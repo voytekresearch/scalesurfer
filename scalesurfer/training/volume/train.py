@@ -137,7 +137,7 @@ def init_training_runtime(model, train_cfg, effective_batch_size=None, device=DE
     )
 
 
-def train_step_runtime(model, runtime, x_cpu, y_cpu):
+def train_step_runtime(model, runtime, x_cpu, y_cpu, loss_fn=None):
     (
         batch_num,
         batch_den,
@@ -161,6 +161,7 @@ def train_step_runtime(model, runtime, x_cpu, y_cpu):
         device=runtime.device,
         patch_size=runtime.patch_size,
         enforce_global_attention=runtime.enforce_global_attention,
+        loss_fn=loss_fn,
     )
     if runtime.scheduler_step_on == "step":
         runtime.scheduler.step()
@@ -173,7 +174,7 @@ def step_scheduler_epoch(runtime, val_metric):
         runtime.scheduler.step(float(val_metric))
 
 
-def evaluate_runtime(model, loader, runtime, max_batches=None, desc="val"):
+def evaluate_runtime(model, loader, runtime, max_batches=None, desc="val", loss_fn=None):
     return evaluate(
         model=model,
         loader=loader,
@@ -188,15 +189,18 @@ def evaluate_runtime(model, loader, runtime, max_batches=None, desc="val"):
         desc=desc,
         device=runtime.device,
         patch_size=runtime.patch_size,
+        loss_fn=loss_fn,
     )
 
-def batch_loss_global(model, xb, yb, patch_chunk_size, patch_size=PATCH_SIZE):
+def batch_loss_global(model, xb, yb, patch_chunk_size, patch_size=PATCH_SIZE, loss_fn=None):
     # xb: [B, D, H, W], yb: [B, D, H, W]
     x5 = xb.unsqueeze(1).float()  # [B,1,D,H,W]
     spatial_shape = tuple(int(v) for v in x5.shape[2:])
     ensure_divisible(spatial_shape, patch_size)
     feat = model.forward_features(x5)
-    return model.loss_from_features(feat, yb, patch_chunk_size=patch_chunk_size)
+    if loss_fn is None:
+        return model.loss_from_features(feat, yb, patch_chunk_size=patch_chunk_size)
+    return loss_fn(model, feat, yb, patch_chunk_size)
 
 
 def batch_loss_on_windows(
@@ -207,6 +211,7 @@ def batch_loss_on_windows(
     requested_window,
     requested_stride,
     patch_size=PATCH_SIZE,
+    loss_fn=None,
 ):
     # xb: [B, D, H, W], yb: [B, D, H, W]
     x5 = xb.unsqueeze(1).float()  # [B,1,D,H,W]
@@ -224,7 +229,10 @@ def batch_loss_on_windows(
         xw = x5[:, :, zs, ys, xs]
         yw = yb[:, zs, ys, xs]
         feat = model.forward_features(xw)
-        loss_w = model.loss_from_features(feat, yw, patch_chunk_size=patch_chunk_size)
+        if loss_fn is None:
+            loss_w = model.loss_from_features(feat, yw, patch_chunk_size=patch_chunk_size)
+        else:
+            loss_w = loss_fn(model, feat, yw, patch_chunk_size)
         total = total + loss_w
     return total / max(1, len(slices))
 
@@ -244,6 +252,7 @@ def train_step_adaptive(
     device=DEVICE,
     patch_size=PATCH_SIZE,
     enforce_global_attention=False,
+    loss_fn=None,
 ):
     # Returns: (loss_num, loss_den, hit_oom, runtime_micro_bs, runtime_patch_chunk, runtime_window)
     hit_oom = False
@@ -270,6 +279,7 @@ def train_step_adaptive(
                             yb=yb,
                             patch_chunk_size=runtime_patch_chunk,
                             patch_size=patch_size,
+                            loss_fn=loss_fn,
                         )
                     else:
                         loss_micro = batch_loss_on_windows(
@@ -280,6 +290,7 @@ def train_step_adaptive(
                             requested_window=runtime_window,
                             requested_stride=runtime_stride,
                             patch_size=patch_size,
+                            loss_fn=loss_fn,
                         )
                     loss_scaled = loss_micro * weight
 
@@ -347,6 +358,7 @@ def evaluate(
     desc="val",
     device=DEVICE,
     patch_size=PATCH_SIZE,
+    loss_fn=None,
 ):
     model.eval()
     if bool(enforce_global_attention):
@@ -375,6 +387,7 @@ def evaluate(
                         yb=yb,
                         patch_chunk_size=runtime_patch_chunk,
                         patch_size=patch_size,
+                        loss_fn=loss_fn,
                     )
                 else:
                     loss_micro = batch_loss_on_windows(
@@ -385,6 +398,7 @@ def evaluate(
                         requested_window=runtime_window,
                         requested_stride=runtime_stride,
                         patch_size=patch_size,
+                        loss_fn=loss_fn,
                     )
             batch_num += float(loss_micro.item()) * int(yb.numel())
 

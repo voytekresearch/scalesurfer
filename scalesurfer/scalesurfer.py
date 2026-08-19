@@ -26,13 +26,14 @@ from scalesurfer.inference._runtime import (
     default_inference_num_workers,
     normalize_writer_backend,
 )
-from scalesurfer.inference._settings import VOLUME_PROVENANCE_FILENAME
+from scalesurfer.inference._settings import DEFAULT_OUTPUT_FS_VERSION, VOLUME_PROVENANCE_FILENAME
 from scalesurfer.models.volume import TransUNet3D
 from scalesurfer.stats import (
     PREDICTED_STATS_LONG_FILENAME,
     PREDICTED_STATS_PROVENANCE_FILENAME,
     ScaleSurferStatsPredictor,
     load_stats_features,
+    resolve_stats_checkpoint_path,
     stats_long_to_wide,
 )
 from scalesurfer.training.volume.config import DEVICE
@@ -49,7 +50,8 @@ class ScaleSurfer(ScaleSurferRuntime):
         *,
         batch_size=1,
         n_jobs_cpu=1,
-        fs_version=7,
+        fs_version=None,
+        volume_checkpoint_path: str | Path | None = None,
         device=None,
         volume_dtype="float32",
         progress=True,
@@ -71,8 +73,18 @@ class ScaleSurfer(ScaleSurferRuntime):
 
         Parameters
         ----------
+        fs_version : int or str, optional
+            Omit to use the current default ``scalesurfer-volume`` model, whose
+            output uses the FreeSurfer 7-compatible label space. Passing an
+            explicit version (5, 6, 7, or 8) selects the corresponding legacy
+            versioned repository.
         volume_dtype : str or torch.dtype, default="float32"
             Floating dtype for volume inference weights and input batches.
+        volume_checkpoint_path : str or pathlib.Path, optional
+            Explicit local volume-model checkpoint. When omitted, the checkpoint
+            registered for ``fs_version`` is resolved from the normal cache/Hugging
+            Face source. The explicit path changes weights only; ``fs_version``
+            remains the output provenance/label-space version.
         compress_orig : bool, default=False
             If True, write mri/orig.pt as a deflated torch zip archive.
             This saves disk space but makes prepare_images CPU-bound.
@@ -105,7 +117,12 @@ class ScaleSurfer(ScaleSurferRuntime):
         self.subject_dir = Path(subject_dir)
         self.batch_size =  batch_size
         self.n_jobs = n_jobs_cpu
-        self.fs_version = normalize_fs_version(fs_version)
+        use_default_volume_model = fs_version is None or str(fs_version).strip().lower() in {"default", "latest"}
+        self.fs_version = (
+            int(DEFAULT_OUTPUT_FS_VERSION)
+            if use_default_volume_model
+            else normalize_fs_version(fs_version)
+        )
         self.conform_backend = conform_backend
         self.compress_orig = bool(compress_orig)
         self.async_writes = bool(async_writes)
@@ -131,7 +148,16 @@ class ScaleSurfer(ScaleSurferRuntime):
         self.df_stats_long = None
         self.device = DEVICE if device is None else device
 
-        self.chkpt_path_volume = resolve_volume_checkpoint_path(self.fs_version)
+        if volume_checkpoint_path is None:
+            self.chkpt_path_volume = resolve_volume_checkpoint_path(
+                None if use_default_volume_model else self.fs_version
+            )
+        else:
+            self.chkpt_path_volume = Path(volume_checkpoint_path).expanduser().resolve()
+            if not self.chkpt_path_volume.is_file():
+                raise FileNotFoundError(
+                    f"Volume checkpoint does not exist: {self.chkpt_path_volume}"
+                )
 
         assert len(anat_files) == len(subjects), "anat_files and subjects must have the same length"
         self.prepare_directories()
@@ -165,14 +191,19 @@ class ScaleSurfer(ScaleSurferRuntime):
         checkpoint_path: str | Path | None = None,
         local_files_only: bool = False,
     ) -> ScaleSurferStatsPredictor:
-        """Lazy load a stats prediction model."""
+        """Lazy load the default stats model, or an explicitly versioned legacy model."""
+        model_selector: int | str = (
+            "default"
+            if fs_version is None or str(fs_version).strip().lower() in {"default", "latest"}
+            else normalize_fs_version(fs_version)
+        )
         key = (
-            normalize_fs_version(self.fs_version if fs_version is None else fs_version),
+            model_selector,
             None if checkpoint_path is None else str(Path(checkpoint_path).expanduser().resolve()),
         )
         if key not in self._stats_predictors:
             self._stats_predictors[key] = ScaleSurferStatsPredictor.from_pretrained(
-                fs_version=key[0],
+                fs_version=model_selector,
                 checkpoint_path=checkpoint_path,
                 device=self.device,
                 local_files_only=local_files_only,
@@ -287,6 +318,7 @@ class ScaleSurfer(ScaleSurferRuntime):
                     output_path=out_path,
                     provenance_filename=VOLUME_PROVENANCE_FILENAME,
                     requested_fs_version=self.fs_version,
+                    requested_checkpoint_path=self.chkpt_path_volume,
                     output_label="aparc+aseg tensor",
                 ):
                     skipped.append(subject)
@@ -465,9 +497,22 @@ class ScaleSurfer(ScaleSurferRuntime):
 
         The returned wide dataframe has one row per subject. It is also stored
         on `self.df_stats`; the long table is stored on `self.df_stats_long`.
+        Omit ``fs_version`` to use ``scalesurfer-stats``. Passing an explicit
+        FreeSurfer version selects the corresponding legacy stats repository.
         """
         t0 = time()
-        stats_fs_version = normalize_fs_version(self.fs_version if fs_version is None else fs_version)
+        use_default_stats_model = fs_version is None or str(fs_version).strip().lower() in {"default", "latest"}
+        stats_fs_version = (
+            int(self.fs_version)
+            if use_default_stats_model
+            else normalize_fs_version(fs_version)
+        )
+        stats_model_selector = None if use_default_stats_model else stats_fs_version
+        resolved_stats_checkpoint = resolve_stats_checkpoint_path(
+            stats_model_selector,
+            checkpoint_path=checkpoint_path,
+            local_files_only=local_files_only,
+        )
         overwrite = self.overwrite if overwrite is None else bool(overwrite)
         subject_list = [str(s) for s in (self.subjects if subjects is None else subjects)]
         known_subjects = {str(s) for s in self.subjects}
@@ -485,6 +530,7 @@ class ScaleSurfer(ScaleSurferRuntime):
                     output_path=long_path,
                     provenance_filename=PREDICTED_STATS_PROVENANCE_FILENAME,
                     requested_fs_version=stats_fs_version,
+                    requested_checkpoint_path=resolved_stats_checkpoint,
                     output_label="predicted stats",
                 ):
                     reusable_subjects.append(subject)
@@ -520,6 +566,7 @@ class ScaleSurfer(ScaleSurferRuntime):
                     output_path=seg_path,
                     provenance_filename=VOLUME_PROVENANCE_FILENAME,
                     requested_fs_version=self.fs_version,
+                    requested_checkpoint_path=self.chkpt_path_volume,
                     output_label="aparc+aseg tensor",
                 ):
                     raise ValueError(
@@ -535,8 +582,8 @@ class ScaleSurfer(ScaleSurferRuntime):
                 )
 
             predictor = self.stats_predictor(
-                fs_version=stats_fs_version,
-                checkpoint_path=checkpoint_path,
+                fs_version=None if use_default_stats_model else stats_fs_version,
+                checkpoint_path=resolved_stats_checkpoint,
                 local_files_only=local_files_only,
             )
             bs = batch_size if batch_size is not None else self.batch_size

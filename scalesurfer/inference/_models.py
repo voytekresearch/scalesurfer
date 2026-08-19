@@ -6,7 +6,10 @@ from pathlib import Path
 
 import torch
 
+from scalesurfer.training.volume.utils import strip_compile_prefix
+
 from ._settings import (
+    DEFAULT_VOLUME_MODEL_SPEC,
     DEFAULT_VOLUME_HF_NAMESPACE,
     VOLUME_DTYPE_ALIASES,
     VOLUME_MODEL_CONFIG,
@@ -57,8 +60,9 @@ def download_volume_checkpoint(spec: dict, *, local_files_only: bool = False) ->
     ))
 
 
-def resolve_volume_checkpoint_path(fs_version: int, *, local_files_only: bool = False) -> Path:
-    spec = VOLUME_MODEL_SPECS[fs_version]
+def resolve_volume_checkpoint_path(fs_version: int | None = None, *, local_files_only: bool = False) -> Path:
+    """Resolve the default model when ``fs_version`` is omitted, else a legacy versioned model."""
+    spec = DEFAULT_VOLUME_MODEL_SPEC if fs_version is None else VOLUME_MODEL_SPECS[fs_version]
     for path in candidate_volume_checkpoint_paths(spec):
         if path.exists():
             return path
@@ -71,11 +75,11 @@ def load_volume_state_dict(path: Path) -> dict:
             from safetensors.torch import load_file
         except ImportError as exc:
             raise ImportError("Install safetensors to load ScaleSurfer volume checkpoints.") from exc
-        return load_file(str(path), device="cpu")
+        return strip_compile_prefix(load_file(str(path), device="cpu"))
     ckpt = torch.load(path, map_location="cpu")
     if not isinstance(ckpt, dict) or "model_state" not in ckpt:
         raise ValueError(f"Checkpoint missing model_state: {path}")
-    return ckpt["model_state"]
+    return strip_compile_prefix(ckpt["model_state"])
 
 
 def shape_tuple(value, fallback: tuple[int, ...]) -> tuple[int, ...]:
@@ -158,4 +162,3 @@ def dense_label_save_dtype(n_classes: int) -> torch.dtype:
     if int(n_classes) <= torch.iinfo(torch.int32).max + 1:
         return torch.int32
     return torch.int64
-

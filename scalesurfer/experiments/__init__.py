@@ -4,7 +4,9 @@ from dataclasses import dataclass
 import json
 import random
 import re
+import shutil
 import time
+import uuid
 from pathlib import Path
 
 import pandas as pd
@@ -23,8 +25,12 @@ from ..training.volume.config import (
 )
 from ..evaluation.volume import build_eval_plot_bundle, collect_test_metrics_fast_cached
 from ..models.volume import TransUNet3D
+from ..training.volume.losses import segmentation_loss_from_features
 from ..training.volume.train import evaluate_runtime, init_training_runtime, step_scheduler_epoch, train_step_runtime
-from ..training.volume.utils import auto_discover_pairs, gpu_mem_gb
+from ..training.volume.utils import auto_discover_pairs, gpu_mem_gb, strip_compile_prefix
+
+
+VOLUME_FINETUNE_RUNNER_REVISION = 2
 
 
 _DS_RE = re.compile(r"(ds\d{6,})", re.IGNORECASE)
@@ -405,7 +411,8 @@ def make_unique_run_dir(base_dir: str | Path, run_name: str) -> Path:
 @dataclass
 class FSExperimentResult:
     run_name: str
-    fs_major: int
+    fs_major: int | None
+    objective: str
     run_dir: Path
     checkpoint_path: Path
     n_train: int
@@ -414,13 +421,23 @@ class FSExperimentResult:
     warmup_steps: int
     cosine_total_steps: int
     best_epoch: int
-    best_val_ce: float
-    final_test_ce: float | None
+    best_val_loss: float
+    final_test_loss: float | None
     history_df: pd.DataFrame
     sample_metrics_df: pd.DataFrame
     region_metrics_df: pd.DataFrame
     timing_df: pd.DataFrame
     plot_bundle: dict
+
+    @property
+    def best_val_ce(self) -> float | None:
+        """Backward-compatible alias for legacy CE-only callers."""
+        return self.best_val_loss if self.objective == "ce" else None
+
+    @property
+    def final_test_ce(self) -> float | None:
+        """Backward-compatible alias for legacy CE-only callers."""
+        return self.final_test_loss if self.objective == "ce" else None
 
 
 def _default_model_overrides() -> dict:
@@ -464,7 +481,7 @@ def _default_train_overrides(checkpoint_path: Path) -> dict:
 def run_short_finetune_experiment(
     *,
     run_name: str,
-    fs_major: int,
+    fs_major: int | None,
     split: dict[str, list[str]],
     base_checkpoint_path: str | Path,
     checkpoint_base_dir: str | Path,
@@ -476,15 +493,24 @@ def run_short_finetune_experiment(
     device: str = DEVICE,
     patch_size: tuple = PATCH_SIZE,
     default_major_for_unmapped: int | None = None,
+    segmentation_objective: str = "ce",
+    dice_fs_ids: list[int] | tuple[int, ...] | None = None,
+    loss_overrides: dict | None = None,
+    evaluate_test_loss: bool = True,
+    collect_test_metrics: bool = True,
+    minimum_checkpoint_free_gb: float = 2.0,
+    strict_base_checkpoint: bool = False,
 ) -> FSExperimentResult:
     """
     Run a compact fine-tuning experiment with unique outputs and cosine+warmup.
 
     - Starts from base_checkpoint_path
     - Trains at most 5 epochs by default
-    - Evaluates only on provided test split
+    - Optionally evaluates only on the provided test split
     - Uses shared DATA_CFG cache_dir by default (override via `data_overrides`)
     - Optional `default_major_for_unmapped` lets non-ds* paths be treated as a chosen major
+    - `segmentation_objective` selects CE or an objective implemented in
+      `training.volume.losses`; `dice_fs_ids` is resolved against the pipeline LUT
     """
     required = ["x_train", "y_train", "x_val", "y_val", "x_test", "y_test"]
     for k in required:
@@ -494,16 +520,17 @@ def run_short_finetune_experiment(
     if len(split["x_train"]) == 0:
         raise ValueError(f"{run_name}: empty training split")
 
-    validate_training_versions(
-        split["x_train"],
-        fs_major_by_dataset,
-        expected_major=int(fs_major),
-        default_major=(
-            int(default_major_for_unmapped)
-            if default_major_for_unmapped is not None
-            else (int(fs_major) if int(fs_major) == 8 else None)
-        ),
-    )
+    if fs_major is not None:
+        validate_training_versions(
+            split["x_train"],
+            fs_major_by_dataset,
+            expected_major=int(fs_major),
+            default_major=(
+                int(default_major_for_unmapped)
+                if default_major_for_unmapped is not None
+                else (int(fs_major) if int(fs_major) == 8 else None)
+            ),
+        )
 
     run_dir = make_unique_run_dir(checkpoint_base_dir, run_name)
     ckpt_path = run_dir / "transunet3d_best.pt"
@@ -543,6 +570,49 @@ def run_short_finetune_experiment(
         device=device,
         patch_size=patch_size,
     )
+    usable_counts = {
+        "train": len(pipeline.train_ds),
+        "val": 0 if pipeline.val_ds is None else len(pipeline.val_ds),
+        "test": 0 if pipeline.test_ds is None else len(pipeline.test_ds),
+    }
+    requested_counts = {
+        part: len(split[f"x_{part}"]) for part in ("train", "val", "test")
+    }
+    if usable_counts != requested_counts:
+        print(
+            f"[{run_name}] cache filtering changed requested train/val/test "
+            f"{requested_counts['train']}/{requested_counts['val']}/{requested_counts['test']} "
+            f"to usable {usable_counts['train']}/{usable_counts['val']}/{usable_counts['test']}"
+        )
+    if usable_counts["train"] == 0:
+        raise ValueError(f"{run_name}: cache filtering removed every training case")
+
+    objective = str(segmentation_objective).strip().lower()
+    resolved_loss_kwargs = dict(loss_overrides or {})
+    resolved_loss_kwargs["objective"] = objective
+    if dice_fs_ids is not None:
+        fs_to_dense = {
+            int(fs_id): dense_idx
+            for dense_idx, fs_id in enumerate(pipeline.class_values.long().cpu().tolist())
+        }
+        missing_fs_ids = sorted(set(map(int, dice_fs_ids)) - set(fs_to_dense))
+        if missing_fs_ids:
+            raise ValueError(
+                f"{run_name}: Dice ontology contains labels absent from the model LUT: "
+                f"{missing_fs_ids}"
+            )
+        resolved_loss_kwargs["dice_class_indices"] = [
+            fs_to_dense[int(fs_id)] for fs_id in dice_fs_ids
+        ]
+
+    def objective_loss(model_, features, labels, patch_chunk_size):
+        return segmentation_loss_from_features(
+            model_,
+            features,
+            labels,
+            patch_chunk_size=patch_chunk_size,
+            **resolved_loss_kwargs,
+        ).loss
 
     epochs = int(train_cfg["epochs"])
     steps_per_epoch = max(1, len(pipeline.train_loader))
@@ -577,9 +647,9 @@ def run_short_finetune_experiment(
         task_type=str(model_cfg.get("task_type", "classification")),
     ).to(device)
 
-    base_ckpt = torch.load(base_checkpoint_path, map_location="cpu")
-    base_state = base_ckpt.get("model_state", base_ckpt)
-    missing, unexpected = model.load_state_dict(base_state, strict=False)
+    base_ckpt = torch.load(base_checkpoint_path, map_location="cpu", weights_only=False)
+    base_state = strip_compile_prefix(base_ckpt.get("model_state", base_ckpt))
+    missing, unexpected = model.load_state_dict(base_state, strict=bool(strict_base_checkpoint))
     if missing:
         print(f"[{run_name}] missing keys while loading base checkpoint: {len(missing)}")
     if unexpected:
@@ -613,7 +683,9 @@ def run_short_finetune_experiment(
             leave=False,
         )
         for x_cpu, y_cpu in pbar:
-            batch_num, batch_den, hit_oom = train_step_runtime(model, runtime, x_cpu, y_cpu)
+            batch_num, batch_den, hit_oom = train_step_runtime(
+                model, runtime, x_cpu, y_cpu, loss_fn=objective_loss
+            )
             epoch_hit_oom = epoch_hit_oom or bool(hit_oom)
 
             train_num += float(batch_num)
@@ -642,6 +714,7 @@ def run_short_finetune_experiment(
                 pipeline.val_loader,
                 runtime,
                 desc=f"{run_name} | epoch {epoch:03d} val",
+                loss_fn=objective_loss,
             )
         else:
             val_loss = train_loss
@@ -653,8 +726,8 @@ def run_short_finetune_experiment(
         history.append(
             {
                 "epoch": int(epoch),
-                "train_ce": float(train_loss),
-                "val_ce": float(val_loss),
+                "train_loss": float(train_loss),
+                "val_loss": float(val_loss),
                 "lr": float(runtime.optimizer.param_groups[0]["lr"]),
                 "micro_bs": int(runtime.runtime_micro_bs),
                 "patch_chunk": int(runtime.runtime_patch_chunk),
@@ -666,8 +739,9 @@ def run_short_finetune_experiment(
         )
 
         print(
-            f"[{run_name}] epoch {epoch:03d} | train_ce={train_loss:.4f} | "
-            f"val_ce={val_loss:.4f} | lr={runtime.optimizer.param_groups[0]['lr']:.2e} | "
+            f"[{run_name}] epoch {epoch:03d} | objective={objective} | "
+            f"train_loss={train_loss:.4f} | val_loss={val_loss:.4f} | "
+            f"lr={runtime.optimizer.param_groups[0]['lr']:.2e} | "
             f"mb={runtime.runtime_micro_bs} | pc={runtime.runtime_patch_chunk} | "
             f"vram={alloc_gb:.1f}/{peak_gb:.1f}GB | t={epoch_sec:.1f}s"
         )
@@ -677,29 +751,44 @@ def run_short_finetune_experiment(
             best_epoch = int(epoch)
             epochs_no_improve = 0
 
-            torch.save(
-                {
-                    "epoch": best_epoch,
-                    "best_val": best_val,
-                    "model_state": model.state_dict(),
-                    "optimizer_state": runtime.optimizer.state_dict(),
-                    "scheduler_state": runtime.scheduler.state_dict(),
-                    "scaler_state": runtime.scaler.state_dict() if runtime.scaler.is_enabled() else None,
-                    "model_cfg": model_cfg,
-                    "train_cfg": train_cfg,
-                    "data_cfg": data_cfg,
-                    "patch_size": patch_size,
-                    "base_volume_shape": pipeline.base_volume_shape,
-                    "n_classes": pipeline.n_classes,
-                    "runtime_micro_bs": runtime.runtime_micro_bs,
-                    "runtime_patch_chunk": runtime.runtime_patch_chunk,
-                    "runtime_window": runtime.runtime_window,
-                    "history": history,
-                    "base_checkpoint_path": str(Path(base_checkpoint_path).resolve()),
-                },
-                ckpt_path,
+            checkpoint_payload = {
+                "epoch": best_epoch,
+                "best_val": best_val,
+                "model_state": strip_compile_prefix(model.state_dict()),
+                "optimizer_state": runtime.optimizer.state_dict(),
+                "scheduler_state": runtime.scheduler.state_dict(),
+                "scaler_state": runtime.scaler.state_dict() if runtime.scaler.is_enabled() else None,
+                "model_cfg": model_cfg,
+                "train_cfg": train_cfg,
+                "data_cfg": data_cfg,
+                "patch_size": patch_size,
+                "base_volume_shape": pipeline.base_volume_shape,
+                "n_classes": pipeline.n_classes,
+                "runtime_micro_bs": runtime.runtime_micro_bs,
+                "runtime_patch_chunk": runtime.runtime_patch_chunk,
+                "runtime_window": runtime.runtime_window,
+                "history": history,
+                "base_checkpoint_path": str(Path(base_checkpoint_path).resolve()),
+                "segmentation_objective": objective,
+                "segmentation_loss_kwargs": resolved_loss_kwargs,
+            }
+            free_gb = shutil.disk_usage(run_dir).free / (1024 ** 3)
+            if free_gb < float(minimum_checkpoint_free_gb):
+                raise RuntimeError(
+                    f"Insufficient free disk for atomic checkpointing: {free_gb:.3f} GiB "
+                    f"available, {minimum_checkpoint_free_gb:.1f} GiB required"
+                )
+            temporary = ckpt_path.with_name(f".{ckpt_path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                torch.save(checkpoint_payload, temporary)
+                temporary.replace(ckpt_path)
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
+            print(
+                f"[{run_name}] saved best checkpoint -> {ckpt_path} "
+                f"(epoch={best_epoch}, val_loss={best_val:.4f})"
             )
-            print(f"[{run_name}] saved best checkpoint -> {ckpt_path} (epoch={best_epoch}, val_ce={best_val:.4f})")
         else:
             epochs_no_improve += 1
 
@@ -711,17 +800,18 @@ def run_short_finetune_experiment(
             break
 
     if ckpt_path.exists():
-        best_ckpt = torch.load(ckpt_path, map_location=device)
-        model.load_state_dict(best_ckpt["model_state"], strict=False)
+        best_ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+        model.load_state_dict(strip_compile_prefix(best_ckpt["model_state"]), strict=True)
 
-    final_test_ce = None
-    if pipeline.test_loader is not None and len(pipeline.test_loader) > 0:
-        final_test_ce = float(
+    final_test_loss = None
+    if evaluate_test_loss and pipeline.test_loader is not None and len(pipeline.test_loader) > 0:
+        final_test_loss = float(
             evaluate_runtime(
                 model,
                 pipeline.test_loader,
                 runtime,
                 desc=f"{run_name} | final test",
+                loss_fn=objective_loss,
             )
         )
 
@@ -732,42 +822,61 @@ def run_short_finetune_experiment(
         )
     )
 
-    sample_metrics_df, region_metrics_df, timing_df = collect_test_metrics_fast_cached(
-        model=model,
-        pipeline=pipeline,
-        class_values=pipeline.class_values,
-        patch_chunk_size=int(train_cfg["patch_chunk_size"]),
-        compute_boundary=False,
-        region_df=None,
-        device=device,
-        results_cache_dir=eval_results_cache_dir,
-        reuse_results_cache=True,
-    )
-    bundle = build_eval_plot_bundle(
-        sample_metrics_df=sample_metrics_df,
-        region_metrics_df=region_metrics_df,
-        method="model",
-        tissue_as_percent=True,
-    )
+    if collect_test_metrics:
+        if pipeline.test_loader is None or len(pipeline.test_loader) == 0:
+            raise ValueError(f"{run_name}: collect_test_metrics=True requires a non-empty test split")
+        sample_metrics_df, region_metrics_df, timing_df = collect_test_metrics_fast_cached(
+            model=model,
+            pipeline=pipeline,
+            class_values=pipeline.class_values,
+            patch_chunk_size=int(train_cfg["patch_chunk_size"]),
+            compute_boundary=False,
+            region_df=None,
+            device=device,
+            results_cache_dir=eval_results_cache_dir,
+            # The evaluator's generic key describes data/metric settings but
+            # intentionally knows nothing about model weights. Namespace it by
+            # this unique run to prevent cross-checkpoint cache collisions.
+            results_cache_name=f"{run_dir.name}_test_eval.pkl",
+            reuse_results_cache=True,
+        )
+        bundle = build_eval_plot_bundle(
+            sample_metrics_df=sample_metrics_df,
+            region_metrics_df=region_metrics_df,
+            method="model",
+            tissue_as_percent=True,
+        )
+    else:
+        sample_metrics_df = pd.DataFrame()
+        region_metrics_df = pd.DataFrame()
+        timing_df = pd.DataFrame()
+        bundle = {}
 
     history_df = pd.DataFrame(history)
     history_df.to_csv(run_dir / "history.csv", index=False)
-    sample_metrics_df.to_csv(run_dir / "sample_metrics.csv", index=False)
-    region_metrics_df.to_csv(run_dir / "region_metrics.csv", index=False)
-    timing_df.to_csv(run_dir / "timing.csv", index=False)
+    if collect_test_metrics:
+        sample_metrics_df.to_csv(run_dir / "sample_metrics.csv", index=False)
+        region_metrics_df.to_csv(run_dir / "region_metrics.csv", index=False)
+        timing_df.to_csv(run_dir / "timing.csv", index=False)
 
     pd.DataFrame(
         {
             "run_name": [run_name],
-            "fs_major": [int(fs_major)],
-            "n_train": [int(len(split["x_train"]))],
-            "n_val": [int(len(split["x_val"]))],
-            "n_test": [int(len(split["x_test"]))],
+            "fs_major": [None if fs_major is None else int(fs_major)],
+            "objective": [objective],
+            "n_train": [int(usable_counts["train"])],
+            "n_val": [int(usable_counts["val"])],
+            "n_test": [int(usable_counts["test"])],
+            "n_train_requested": [int(requested_counts["train"])],
+            "n_val_requested": [int(requested_counts["val"])],
+            "n_test_requested": [int(requested_counts["test"])],
             "warmup_steps": [int(warmup_steps)],
             "cosine_total_steps": [int(total_steps)],
             "best_epoch": [int(best_epoch)],
-            "best_val_ce": [float(best_val)],
-            "final_test_ce": [float(final_test_ce) if final_test_ce is not None else float("nan")],
+            "best_val_loss": [float(best_val)],
+            "final_test_loss": [
+                float(final_test_loss) if final_test_loss is not None else float("nan")
+            ],
             "run_dir": [str(run_dir.resolve())],
             "checkpoint_path": [str(ckpt_path.resolve())],
         }
@@ -775,17 +884,18 @@ def run_short_finetune_experiment(
 
     return FSExperimentResult(
         run_name=run_name,
-        fs_major=int(fs_major),
+        fs_major=(None if fs_major is None else int(fs_major)),
+        objective=objective,
         run_dir=run_dir,
         checkpoint_path=ckpt_path,
-        n_train=int(len(split["x_train"])),
-        n_val=int(len(split["x_val"])),
-        n_test=int(len(split["x_test"])),
+        n_train=int(usable_counts["train"]),
+        n_val=int(usable_counts["val"]),
+        n_test=int(usable_counts["test"]),
         warmup_steps=int(warmup_steps),
         cosine_total_steps=int(total_steps),
         best_epoch=int(best_epoch),
-        best_val_ce=float(best_val),
-        final_test_ce=(None if final_test_ce is None else float(final_test_ce)),
+        best_val_loss=float(best_val),
+        final_test_loss=(None if final_test_loss is None else float(final_test_loss)),
         history_df=history_df,
         sample_metrics_df=sample_metrics_df,
         region_metrics_df=region_metrics_df,

@@ -1,9 +1,11 @@
+import json
 from pathlib import Path
 
 import nibabel as nib
 import numpy as np
 import pandas as pd
 import torch
+import pytest
 
 import scalesurfer.scalesurfer as scalesurfer_module
 import scalesurfer.inference._datasets as inference_datasets
@@ -51,7 +53,13 @@ def test_notebook_and_readme_inference_flow_with_simulated_data(tmp_path, monkey
 
     checkpoint = tmp_path / "transunet3d.safetensors"
     checkpoint.touch()
-    monkeypatch.setattr(scalesurfer_module, "resolve_volume_checkpoint_path", lambda version: checkpoint)
+    resolved_versions = []
+    monkeypatch.setattr(
+        scalesurfer_module,
+        "resolve_volume_checkpoint_path",
+        lambda version: resolved_versions.append(version) or checkpoint,
+    )
+    monkeypatch.setattr(scalesurfer_module, "resolve_stats_checkpoint_path", lambda *args, **kwargs: checkpoint)
     monkeypatch.setattr(inference_datasets, "CONFORM_SHAPE", (24, 24, 24))
     monkeypatch.setattr(inference_io, "CONFORM_SHAPE", (24, 24, 24))
 
@@ -76,7 +84,7 @@ def test_notebook_and_readme_inference_flow_with_simulated_data(tmp_path, monkey
         verbose=False,
     )
     surfer._model_volume = _SimulatedVolumeModel()
-    surfer._stats_predictors[(7, None)] = _SimulatedStatsPredictor(checkpoint)
+    surfer._stats_predictors[("default", str(checkpoint.resolve()))] = _SimulatedStatsPredictor(checkpoint)
 
     surfer.prepare_images()
     surfer.predict_volumes()
@@ -89,3 +97,50 @@ def test_notebook_and_readme_inference_flow_with_simulated_data(tmp_path, monkey
     assert tuple(torch.load(mri_dir / "aparc+aseg.pt", weights_only=True).shape) == (24, 24, 24)
     assert list(stats["subject"]) == ["sub-sim"]
     assert display == "simulated-display"
+    assert resolved_versions == [None]
+
+
+def test_explicit_volume_checkpoint_bypasses_registered_checkpoint_resolution(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "custom-volume.pt"
+    checkpoint.touch()
+    monkeypatch.setattr(
+        scalesurfer_module,
+        "resolve_volume_checkpoint_path",
+        lambda version: (_ for _ in ()).throw(AssertionError("resolver must not run")),
+    )
+
+    surfer = ScaleSurfer(
+        [], [], tmp_path / "subjects-explicit", fs_version=6,
+        volume_checkpoint_path=checkpoint, device="cpu", progress=False, verbose=False,
+    )
+
+    assert surfer.fs_version == 6
+    assert surfer.chkpt_path_volume == checkpoint.resolve()
+
+
+def test_output_reuse_rejects_a_different_checkpoint_with_same_fs_version(tmp_path):
+    current = tmp_path / "current.safetensors"
+    previous = tmp_path / "previous.safetensors"
+    current.touch()
+    previous.touch()
+    surfer = ScaleSurfer(
+        [], [], tmp_path / "subjects-reuse", fs_version=7,
+        volume_checkpoint_path=current, device="cpu", progress=False, verbose=False,
+    )
+    subject = "sub-test"
+    output = surfer.subject_dir / subject / "mri" / "aparc+aseg.pt"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.touch()
+    provenance = surfer.subject_dir / subject / "scripts" / "scalesurfer_aparc_aseg.json"
+    provenance.parent.mkdir(parents=True, exist_ok=True)
+    provenance.write_text(json.dumps({"fs_version": 7, "checkpoint_path": str(previous)}))
+
+    with pytest.raises(ValueError, match="different checkpoint|resolved"):
+        surfer._check_existing_output_version(
+            subject,
+            output_path=output,
+            provenance_filename="scalesurfer_aparc_aseg.json",
+            requested_fs_version=7,
+            requested_checkpoint_path=current,
+            output_label="aparc+aseg tensor",
+        )

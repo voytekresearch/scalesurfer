@@ -4,6 +4,25 @@ import torch
 
 from .config import DEVICE, PATCH_SIZE
 
+
+def strip_compile_prefix(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Return a raw-module state dict from ``torch.compile`` checkpoints.
+
+    ``OptimizedModule.state_dict()`` prefixes parameters with ``_orig_mod.``.
+    Removing that wrapper namespace is lossless, but collisions are rejected so
+    a malformed checkpoint can never silently replace a parameter.
+    """
+
+    normalized: dict[str, torch.Tensor] = {}
+    for key, value in state_dict.items():
+        key = str(key)
+        while key.startswith("_orig_mod."):
+            key = key.removeprefix("_orig_mod.")
+        if key in normalized:
+            raise ValueError(f"State-dict key collision after removing _orig_mod.: {key}")
+        normalized[key] = value
+    return normalized
+
 def auto_discover_pairs(root=Path("tensors")):
     root = Path(root)
     if not root.exists():

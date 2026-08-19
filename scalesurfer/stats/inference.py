@@ -50,8 +50,12 @@ APARC_TABLE_MEASURE_ORDER = (
 VOLUME_TABLE_MEASURE_ORDER = ("Volume_mm3",)
 
 
-def stats_repo_name(fs_version: int | str) -> str:
+def stats_repo_name(fs_version: int | str | None = None) -> str:
+    if fs_version is None:
+        return "scalesurfer-stats"
     version = str(fs_version).strip().lower()
+    if version in {"default", "latest", "v567", "567"}:
+        return "scalesurfer-stats"
     if version in {"base", "all", "base_all", "stats_base_all"}:
         return "scalesurfer-stats-base"
     for prefix in ("stats_fsv", "fsv", "fs", "v"):
@@ -99,7 +103,7 @@ def _download_stats_file(repo_name: str, filename: str, *, local_files_only: boo
 
 
 def resolve_stats_checkpoint_path(
-    fs_version: int | str = 7,
+    fs_version: int | str | None = None,
     *,
     checkpoint_path: str | Path | None = None,
     local_files_only: bool = False,
@@ -130,7 +134,7 @@ def resolve_stats_checkpoint_path(
 
 
 def resolve_stats_config_path(
-    fs_version: int | str = 7,
+    fs_version: int | str | None = None,
     *,
     config_path: str | Path | None = None,
     local_files_only: bool = False,
@@ -608,7 +612,7 @@ class ScaleSurferStatsPredictor:
     @classmethod
     def from_pretrained(
         cls,
-        fs_version: int | str = 7,
+        fs_version: int | str | None = None,
         *,
         checkpoint_path: str | Path | None = None,
         device: str | torch.device = "cpu",

@@ -5,6 +5,8 @@ import torch
 
 VOLUME_MODEL_FILENAME = "transunet3d.safetensors"
 DEFAULT_VOLUME_HF_NAMESPACE = "rphammonds"
+DEFAULT_VOLUME_MODEL_SPEC = {"repo_name": "scalesurfer-volume"}
+DEFAULT_OUTPUT_FS_VERSION = 7
 VOLUME_MODEL_CONFIG = {
     "n_classes": 118,
     "in_channels": 1,
@@ -37,4 +39,3 @@ VOLUME_MODEL_SPECS = {
 }
 VOLUME_PROVENANCE_FILENAME = "scalesurfer_aparc_aseg.json"
 VOLUME_LOG_FILENAME = "scalesurfer_aparc_aseg.log"
-

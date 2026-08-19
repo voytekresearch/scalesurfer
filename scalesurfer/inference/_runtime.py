@@ -99,6 +99,7 @@ class ScaleSurferRuntime:
         output_path: Path,
         provenance_filename: str,
         requested_fs_version: int,
+        requested_checkpoint_path: str | Path | None = None,
         output_label: str,
     ) -> bool:
         if not output_path.exists():
@@ -112,6 +113,16 @@ class ScaleSurferRuntime:
                 f"but the current call requested version {requested_fs_version}. "
                 "Pass overwrite=True or use a separate subjects_dir."
             )
+        existing_checkpoint = None if not payload else payload.get("checkpoint_path")
+        if requested_checkpoint_path is not None and existing_checkpoint:
+            existing_path = Path(str(existing_checkpoint)).expanduser().resolve()
+            requested_path = Path(requested_checkpoint_path).expanduser().resolve()
+            if existing_path != requested_path:
+                raise ValueError(
+                    f"Refusing to reuse existing {output_label} for subject {subject!r}: "
+                    f"it was created with checkpoint {existing_path}, but the current call "
+                    f"resolved {requested_path}. Pass overwrite=True or use a separate subjects_dir."
+                )
         return True
 
     def _write_volume_provenance(self, subject: str) -> None:

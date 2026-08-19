@@ -9,11 +9,13 @@ from pathlib import Path
 
 _DEFAULT_HF_NAMESPACE = "rphammonds"
 _MODEL_REPOS = {
+    "volume": ("scalesurfer-volume", "transunet3d.safetensors"),
     "volume-v5": ("scalesurfer-v5", "transunet3d.safetensors"),
     "volume-v6": ("scalesurfer-v6", "transunet3d.safetensors"),
     "volume-v7": ("scalesurfer-v7", "transunet3d.safetensors"),
     "volume-v8": ("scalesurfer-v8", "transunet3d.safetensors"),
     "stats-base": ("scalesurfer-stats-base", "stats_model.safetensors"),
+    "stats": ("scalesurfer-stats", "stats_model.safetensors"),
     "stats-v6": ("scalesurfer-stats-v6", "stats_model.safetensors"),
     "stats-v7": ("scalesurfer-stats-v7", "stats_model.safetensors"),
     "stats-v8": ("scalesurfer-stats-v8", "stats_model.safetensors"),
@@ -22,11 +24,14 @@ _MODEL_REPOS = {
 
 def _selected_models(fs_versions: int | str | Iterable[int | str] | None) -> dict[str, tuple[str, str]]:
     if fs_versions is None:
-        return _MODEL_REPOS
+        return {name: _MODEL_REPOS[name] for name in ("volume", "stats")}
     versions = [fs_versions] if isinstance(fs_versions, (int, str)) else list(fs_versions)
     selected: dict[str, tuple[str, str]] = {}
     for value in versions:
         version = str(value).strip().lower()
+        if version in {"default", "latest", "v567", "567"}:
+            selected.update({name: _MODEL_REPOS[name] for name in ("volume", "stats")})
+            continue
         if version in {"base", "all", "base_all", "stats_base_all"}:
             selected["stats-base"] = _MODEL_REPOS["stats-base"]
             continue
@@ -57,9 +62,11 @@ def fetch_all_models(
     By default, Hugging Face checks the latest revision and reuses matching
     content-addressed cache entries, downloading only missing or updated files.
     Set ``force_download=True`` only to redownload every file unconditionally.
-    Pass one or more ``fs_versions`` to restrict downloads, for example
+    With no selector, only the current ``scalesurfer-volume`` and
+    ``scalesurfer-stats`` defaults are fetched. Pass one or more explicit
+    ``fs_versions`` to fetch legacy versioned models, for example
     ``fs_versions=7`` or ``fs_versions=(6, 7)``. ``"base"`` selects the
-    version-independent base stats model.
+    legacy version-independent stats model.
     """
     try:
         from huggingface_hub import hf_hub_download

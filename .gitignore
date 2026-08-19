@@ -13,3 +13,5 @@ wheels/
 *cache*
 *checkpoints*
 * copy*
+/scalesurfer/experiments/.segmentation_tools/
+/data/method_comparison/
