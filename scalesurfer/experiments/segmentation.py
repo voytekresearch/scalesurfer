@@ -661,6 +661,122 @@ def _run_command(
     return elapsed
 
 
+def _load_native_batch_timings(path: Path) -> list[dict]:
+    """Load a runner sidecar containing native batch/subject durations."""
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Could not read native timing sidecar {path}") from exc
+    batches = payload.get("batches") if isinstance(payload, dict) else None
+    if not isinstance(batches, list) or not batches:
+        raise RuntimeError(f"Native timing sidecar has no batches: {path}")
+    return batches
+
+
+def _subject_timing_rows(
+    method: str,
+    cases: Sequence[ComparisonCase],
+    native_batches: Sequence[Mapping],
+    *,
+    elapsed_sec: float,
+    device: str,
+    device_name: str,
+    batch_size: int,
+    batch_dimension: str,
+    timing_mode: str,
+    native_is_inference: bool = True,
+    extra: Mapping | None = None,
+) -> list[dict]:
+    """Expand independent native timings into one provenance row per subject.
+
+    ``runtime_sec`` is the native batch duration per image. Runner-level
+    overhead (model setup, final asynchronous writes, and standardization) is
+    apportioned equally per image so the subject-weighted batch durations sum
+    exactly to the measured end-to-end runtime. Only the first subject in each
+    batch has ``timing_observation=True``; statistical summaries must use those
+    independent observations rather than treating repeated subject rows as
+    independent measurements.
+    """
+
+    expected = [case.case_id for case in cases]
+    observed = [str(case_id) for batch in native_batches for case_id in batch["case_ids"]]
+    if observed != expected:
+        raise RuntimeError(
+            f"{method} native timing cases do not match benchmark order: "
+            f"expected {len(expected)}, observed {len(observed)}"
+        )
+    core_elapsed = [float(batch["elapsed_sec"]) for batch in native_batches]
+    if any(value < 0 or not np.isfinite(value) for value in core_elapsed):
+        raise RuntimeError(f"{method} returned an invalid native batch duration")
+    elapsed_sec = float(elapsed_sec)
+    if elapsed_sec < 0 or not np.isfinite(elapsed_sec):
+        raise RuntimeError(f"{method} returned an invalid end-to-end duration")
+    # Native work can be timed more finely than the outer wall clock. Clamp the
+    # residual at zero, then normalize to retain the authoritative wall time.
+    core_total = sum(core_elapsed)
+    scale = min(1.0, elapsed_sec / core_total) if core_total > 0 else 1.0
+    scaled_core = [value * scale for value in core_elapsed]
+    inference_elapsed = [
+        (
+            float(batch.get("inference_elapsed_sec", batch["elapsed_sec"])) * scale
+            if native_is_inference
+            else np.nan
+        )
+        for batch in native_batches
+    ]
+    residual_per_subject = max(0.0, elapsed_sec - sum(scaled_core)) / len(cases)
+    run_digest = sha1(
+        f"{method}|{perf_counter()}|{'|'.join(expected)}".encode("utf-8")
+    ).hexdigest()[:12]
+    case_by_id = {case.case_id: case for case in cases}
+    rows: list[dict] = []
+    for batch_index, (batch, native_elapsed, batch_inference) in enumerate(
+        zip(native_batches, scaled_core, inference_elapsed)
+    ):
+        case_ids = [str(value) for value in batch["case_ids"]]
+        n_subjects = len(case_ids)
+        if n_subjects < 1:
+            raise RuntimeError(f"{method} returned an empty native timing batch")
+        allocated_elapsed = native_elapsed + residual_per_subject * n_subjects
+        per_image = allocated_elapsed / n_subjects
+        inference_per_image = batch_inference / n_subjects if native_is_inference else np.nan
+        batch_id = f"{method}-{run_digest}-{batch_index:04d}"
+        for offset, case_id in enumerate(case_ids):
+            if case_id not in case_by_id:
+                raise RuntimeError(f"{method} timed unknown case {case_id!r}")
+            is_observation = offset == 0
+            row = {
+                "method": method,
+                "case_id": case_id,
+                "prepare_sec": np.nan,
+                "inference_sec": inference_per_image,
+                "standardize_sec": residual_per_subject,
+                "runtime_sec": per_image,
+                "device": device,
+                "device_name": device_name,
+                "batch_size": batch_size,
+                "batch_dimension": batch_dimension,
+                "timing_mode": timing_mode,
+                "timing_run_id": run_digest,
+                "batch_index": batch_index,
+                "batch_id": batch_id,
+                "batch_n_subjects": n_subjects,
+                "batch_native_elapsed_sec": native_elapsed if is_observation else np.nan,
+                "batch_elapsed_sec": allocated_elapsed if is_observation else np.nan,
+                "batch_inference_elapsed_sec": (
+                    batch_inference if is_observation and native_is_inference else np.nan
+                ),
+                "timing_observation": is_observation,
+                "status": "ok",
+                "error": "",
+            }
+            if extra:
+                row.update(extra)
+            rows.append(row)
+    return rows
+
+
 def _standardize_prediction(raw_path: Path, reference_path: Path, output_path: Path) -> Path:
     predicted = nib.as_closest_canonical(nib.load(str(raw_path)))
     reference = nib.as_closest_canonical(nib.load(str(reference_path)))
@@ -712,7 +828,7 @@ def _run_synthseg(
     robust: bool,
     threads: int,
     device: str,
-) -> float:
+) -> dict:
     executable = _synthseg_bin()
     if executable is None:
         raise FileNotFoundError("mri_synthseg was not found; set SYNTHSEG_BIN or FREESURFER_HOME")
@@ -731,15 +847,26 @@ def _run_synthseg(
     output_list.write_text(
         "".join(f"{raw_path}\n" for _, _, raw_path in records), encoding="utf-8"
     )
+    env = _synthseg_device_env(device)
+    fs_home = Path(env.get("FREESURFER_HOME", executable.parent.parent))
+    fspython = executable.parent / "fspython"
+    synthseg_script = fs_home / "python/scripts/mri_synthseg"
+    if not fspython.is_file() or not synthseg_script.is_file():
+        raise FileNotFoundError(
+            f"Could not locate fspython/SynthSeg script beside {executable}"
+        )
+    timing_sidecar = raw_dir / "native_timings.json"
+    timing_sidecar.unlink(missing_ok=True)
     command = [
-        executable, "--i", input_list, "--o", output_list, "--parc", "--keepgeom",
+        fspython, Path(__file__).with_name("synthseg_batch.py"),
+        "--timing-json", timing_sidecar, "--synthseg-script", synthseg_script,
+        "--i", input_list, "--o", output_list, "--parc", "--keepgeom",
         "--threads", str(max(1, int(threads))),
     ]
     if robust:
         command.append("--robust")
     if device == "cpu":
         command.append("--cpu")
-    env = _synthseg_device_env(device)
     started = perf_counter()
     _run_command(
         command,
@@ -752,7 +879,15 @@ def _run_synthseg(
         _standardize_prediction(
             raw_path, paths["reference"], prediction_path(case, method, output_root)
         )
-    return perf_counter() - started
+    elapsed = perf_counter() - started
+    native = _load_native_batch_timings(timing_sidecar)
+    if len(native) != len(cases):
+        raise RuntimeError(
+            f"SynthSeg recorded {len(native)} subject timings for {len(cases)} cases"
+        )
+    for case, batch in zip(cases, native):
+        batch["case_ids"] = [case.case_id]
+    return {"elapsed_sec": elapsed, "batches": native}
 
 
 def _run_fastsurfer(
@@ -762,7 +897,7 @@ def _run_fastsurfer(
     device: str,
     batch_size: int,
     threads: int,
-) -> float:
+) -> dict:
     home = Path(os.environ.get("FASTSURFER_HOME", _tool_root() / "FastSurfer"))
     python = _fastsurfer_python()
     script = home / "FastSurferCNN/run_prediction.py"
@@ -776,8 +911,11 @@ def _run_fastsurfer(
         "".join(f"{paths['root']}\n" for _, paths in records), encoding="utf-8"
     )
     command_device = "cuda" if device.startswith("cuda:") else device
+    timing_sidecar = subjects_dir / "native_timings.json"
+    timing_sidecar.unlink(missing_ok=True)
     command = [
-        python, script, "--csv_file", input_list, "--t1", "orig.nii.gz",
+        python, Path(__file__).with_name("fastsurfer_batch.py"),
+        "--timing-json", timing_sidecar, "--csv_file", input_list, "--t1", "orig.nii.gz",
         "--sd", subjects_dir, "--device", command_device,
         "--batch_size", str(max(1, int(batch_size))),
         "--threads", str(max(1, int(threads))),
@@ -802,7 +940,18 @@ def _run_fastsurfer(
             paths["reference"],
             prediction_path(case, "fastsurfer", output_root),
         )
-    return perf_counter() - started
+    elapsed = perf_counter() - started
+    native = _load_native_batch_timings(timing_sidecar)
+    # The wrapper records one loaded-model prediction per subject. FastSurfer's
+    # configured batch_size remains a 2D-slice batch, not a subject batch.
+    case_ids = [case.case_id for case in cases]
+    if len(native) != len(case_ids):
+        raise RuntimeError(
+            f"FastSurfer recorded {len(native)} subject timings for {len(case_ids)} cases"
+        )
+    for case_id, batch in zip(case_ids, native):
+        batch["case_ids"] = [case_id]
+    return {"elapsed_sec": elapsed, "batches": native}
 
 
 def _run_brainchop(
@@ -811,7 +960,7 @@ def _run_brainchop(
     *,
     device: str,
     batch_size: int,
-) -> float:
+) -> dict:
     executable = _brainchop_bin()
     if executable is None:
         raise FileNotFoundError("BrainChop CLI was not found; run segmentation.sh --brainchop")
@@ -843,12 +992,15 @@ def _run_brainchop(
         json.dumps([{"input": row["input"], "output": row["output"]} for row in records]),
         encoding="utf-8",
     )
+    timing_sidecar = output_root / "raw/brainchop/native_timings.json"
+    timing_sidecar.unlink(missing_ok=True)
     command = [
         executable.parent / "python",
         Path(__file__).with_name("brainchop_batch.py"),
         "--manifest", manifest,
         "--model-dir", model_dir,
         "--batch-size", str(max(1, int(batch_size))),
+        "--timing-json", timing_sidecar,
     ]
     env = _subprocess_device_env(device)
     # Codex/dev containers may set DEBUG to strings such as "release". Tinygrad
@@ -899,7 +1051,19 @@ def _run_brainchop(
             paths["reference"],
             prediction_path(case, "brainchop", output_root),
         )
-    return perf_counter() - started
+    elapsed = perf_counter() - started
+    native = _load_native_batch_timings(timing_sidecar)
+    expected_batches = [
+        [case.case_id for case in cases[start : start + max(1, int(batch_size))]]
+        for start in range(0, len(cases), max(1, int(batch_size)))
+    ]
+    if len(native) != len(expected_batches):
+        raise RuntimeError(
+            f"BrainChop recorded {len(native)} batches; expected {len(expected_batches)}"
+        )
+    for case_ids, batch in zip(expected_batches, native):
+        batch["case_ids"] = case_ids
+    return {"elapsed_sec": elapsed, "batches": native}
 
 
 def _write_scalesurfer_benchmark_prediction(
@@ -1085,6 +1249,7 @@ def _run_scalesurfer(
             writer_work_sec += float(elapsed)
 
     inference_total = 0.0
+    native_batches: list[dict] = []
     with ThreadPoolExecutor(max_workers=writer_workers, thread_name_prefix="scalesurfer-write") as executor:
         for indices, images_cpu in tqdm(
             loader,
@@ -1092,6 +1257,7 @@ def _run_scalesurfer(
             desc="ScaleSurfer",
             unit="batch",
         ):
+            batch_started = _synchronized_time(device)
             images = images_cpu.to(device=device, dtype=torch.float32, non_blocking=True).unsqueeze(1)
             infer_started = _synchronized_time(device)
             with torch.inference_mode():
@@ -1104,7 +1270,8 @@ def _run_scalesurfer(
                         images, patch_chunk_size=patch_chunk_size
                     )
             infer_finished = _synchronized_time(device)
-            inference_total += infer_finished - infer_started
+            batch_inference = infer_finished - infer_started
+            inference_total += batch_inference
             dense_batch = dense_batch.to(device="cpu", dtype=torch.int16)
             for offset, case_index in enumerate(indices.tolist()):
                 case = cases[int(case_index)]
@@ -1119,6 +1286,13 @@ def _run_scalesurfer(
             if len(pending) >= max_pending:
                 done, pending = wait(pending, return_when=FIRST_COMPLETED)
                 collect(done)
+            native_batches.append(
+                {
+                    "case_ids": [cases[int(index)].case_id for index in indices.tolist()],
+                    "elapsed_sec": perf_counter() - batch_started,
+                    "inference_elapsed_sec": batch_inference,
+                }
+            )
         if pending:
             done, _ = wait(pending)
             collect(done)
@@ -1137,34 +1311,33 @@ def _run_scalesurfer(
     end_to_end_total = cache_finished - started
     residual_total = max(0.0, end_to_end_total - (constructed - started) - inference_total)
     timing_mode = (
-        f"direct tensor, batch-amortized across {n_cases} subjects "
-        f"(subject_batch_size={effective_batch_size}, writes={writer_workers} threads)"
+        f"native subject batches ({len(native_batches)} observations, "
+        f"subject_batch_size={effective_batch_size}, writes={writer_workers} threads)"
     )
-    rows = []
-    for case in cases:
-        rows.append(
-            {
-                "method": "scalesurfer",
-                "case_id": case.case_id,
-                "model_setup_sec": (constructed - started) / n_cases,
-                "prepare_sec": 0.0,
-                "inference_sec": inference_total / n_cases,
-                "standardize_sec": residual_total / n_cases,
-                "write_worker_sec": writer_work_sec / n_cases,
-                "runtime_sec": end_to_end_total / n_cases,
-                "device": device,
-                "device_name": _device_name(device),
-                "batch_size": effective_batch_size,
-                "batch_dimension": "subjects",
-                "timing_mode": timing_mode,
-                "weight_dtype": "float32",
-                "compute_dtype": str(inference_dtype).removeprefix("torch."),
-                "model_version": resolved_model_version,
-                "model_checkpoint": str(resolved_checkpoint),
-                "status": "ok",
-                "error": "",
-            }
-        )
+    rows = _subject_timing_rows(
+        "scalesurfer",
+        cases,
+        native_batches,
+        elapsed_sec=end_to_end_total,
+        device=device,
+        device_name=_device_name(device),
+        batch_size=effective_batch_size,
+        batch_dimension="subjects",
+        timing_mode=timing_mode,
+        extra={
+            "weight_dtype": "float32",
+            "compute_dtype": str(inference_dtype).removeprefix("torch."),
+            "model_version": resolved_model_version,
+            "model_checkpoint": str(resolved_checkpoint),
+        },
+    )
+    setup_per_subject = (constructed - started) / n_cases
+    standardize_per_subject = residual_total / n_cases
+    for row in rows:
+        row["model_setup_sec"] = setup_per_subject
+        row["prepare_sec"] = 0.0
+        row["standardize_sec"] = standardize_per_subject
+        row["write_worker_sec"] = writer_work_sec / n_cases
     return rows
 
 
@@ -1186,13 +1359,15 @@ def run_benchmark(
     scalesurfer_patch_chunk_size: int | None = 192,
     preserve_unselected: bool = True,
 ) -> pd.DataFrame:
-    """Run selected methods and persist batch-amortized throughput timings.
+    """Run selected methods and persist native-batch throughput timings.
 
     ``batch_sizes`` can set a VRAM-calibrated limit per method; ``batch_size``
     is the fallback. ScaleSurfer and BrainChop batch subjects. FastSurfer uses
     its native 2D-slice batch while processing all subjects in one loaded-model
     command. SynthSeg does not expose batching, but all subjects share one
-    loaded-model process. The batch dimension is recorded on every timing row.
+    loaded-model process. A single row in every native batch is marked as an
+    independent timing observation; the other subject rows retain provenance
+    without being counted again when estimating runtime variance.
     When running a method subset, ``preserve_unselected=True`` retains existing
     timing rows for every unselected method. This makes a ScaleSurfer-only model
     refresh safe for a completed comparison.
@@ -1241,7 +1416,7 @@ def run_benchmark(
             return min(configured_batch_sizes[method], n_cases), "subjects"
         if method == "fastsurfer":
             return configured_batch_sizes[method], "2D slices"
-        return 1, "unsupported (sequential subjects)"
+        return 1, "subjects (sequential)"
 
     def reused_row(method: str, case: ComparisonCase, n_cases: int) -> dict:
         expected_batch_size, expected_dimension = batch_metadata(method, n_cases)
@@ -1269,6 +1444,14 @@ def run_benchmark(
             "batch_size": expected_batch_size,
             "batch_dimension": expected_dimension,
             "timing_mode": "reused output (not timed)",
+            "timing_run_id": np.nan,
+            "batch_index": np.nan,
+            "batch_id": np.nan,
+            "batch_n_subjects": np.nan,
+            "batch_native_elapsed_sec": np.nan,
+            "batch_elapsed_sec": np.nan,
+            "batch_inference_elapsed_sec": np.nan,
+            "timing_observation": False,
             "status": "reused",
             "error": "",
         }
@@ -1329,15 +1512,15 @@ def run_benchmark(
 
         try:
             if method == "synthseg":
-                elapsed = _run_synthseg(
+                result = _run_synthseg(
                     pending_cases, output_root, robust=False, threads=threads, device=device
                 )
             elif method == "synthseg_robust":
-                elapsed = _run_synthseg(
+                result = _run_synthseg(
                     pending_cases, output_root, robust=True, threads=threads, device=device
                 )
             elif method == "fastsurfer":
-                elapsed = _run_fastsurfer(
+                result = _run_fastsurfer(
                     pending_cases,
                     output_root,
                     device=device,
@@ -1345,7 +1528,7 @@ def run_benchmark(
                     threads=threads,
                 )
             elif method == "brainchop":
-                elapsed = _run_brainchop(
+                result = _run_brainchop(
                     pending_cases,
                     output_root,
                     device=device,
@@ -1353,29 +1536,28 @@ def run_benchmark(
                 )
             else:
                 raise AssertionError(f"No runner registered for {method}")
-            per_subject = elapsed / len(pending_cases)
-            timing_mode = (
-                f"batch-amortized across {len(pending_cases)} subjects "
-                f"({batch_dimension} batch_size={effective_batch_size})"
-            )
-            for case in pending_cases:
-                rows.append(
-                    {
-                        "method": method,
-                        "case_id": case.case_id,
-                        "prepare_sec": np.nan,
-                        "inference_sec": np.nan,
-                        "standardize_sec": np.nan,
-                        "runtime_sec": per_subject,
-                        "device": device,
-                        "device_name": device_name,
-                        "batch_size": effective_batch_size,
-                        "batch_dimension": batch_dimension,
-                        "timing_mode": timing_mode,
-                        "status": "ok",
-                        "error": "",
-                    }
+            n_observations = len(result["batches"])
+            if method == "fastsurfer":
+                observation_unit = "one subject (internal 2D-slice batches)"
+            elif method.startswith("synthseg"):
+                observation_unit = "one sequential subject (single loaded-model CLI)"
+            else:
+                observation_unit = f"native subject batches of up to {effective_batch_size}"
+            timing_mode = f"{observation_unit}; {n_observations} independent observation(s)"
+            rows.extend(
+                _subject_timing_rows(
+                    method,
+                    pending_cases,
+                    result["batches"],
+                    elapsed_sec=result["elapsed_sec"],
+                    device=device,
+                    device_name=device_name,
+                    batch_size=effective_batch_size,
+                    batch_dimension=batch_dimension,
+                    timing_mode=timing_mode,
+                    native_is_inference=not method.startswith("synthseg"),
                 )
+            )
         except Exception as exc:
             if not continue_on_error:
                 raise
@@ -1732,27 +1914,97 @@ def summarize_benchmark(
         .agg(n_cases=("case_id", "nunique"), **{column: (column, "mean") for column in metric_columns})
     )
     if timings is not None and not timings.empty:
-        valid = timings[timings["runtime_sec"].notna()]
-        timing_summary = valid.groupby("method", as_index=False).agg(
-            runtime_sec=("runtime_sec", "mean"),
-            runtime_sd_sec=("runtime_sec", "std"),
-            n_timed=("runtime_sec", "count"),
+        runtime = runtime_statistics(timings).reset_index()
+        timing_summary = runtime.rename(
+            columns={
+                "mean": "runtime_sec",
+                "std": "runtime_sd_sec",
+                "count": "n_timed",
+                "inference_mean": "inference_sec",
+                "inference_std": "inference_sd_sec",
+            }
         )
-        if "inference_sec" in valid.columns:
-            inference_summary = (
-                valid.loc[valid["inference_sec"].notna()]
-                .groupby("method", as_index=False)
-                .agg(
-                    inference_sec=("inference_sec", "mean"),
-                    inference_sd_sec=("inference_sec", "std"),
-                )
-            )
-            timing_summary = timing_summary.merge(inference_summary, on="method", how="left")
         summary = summary.merge(timing_summary, on="method", how="left")
         summary["subjects_per_hour"] = 3600.0 / summary["runtime_sec"]
         if "inference_sec" in summary.columns:
             summary["subjects_per_hour_inference"] = 3600.0 / summary["inference_sec"]
     return summary.sort_values("macro_dice_common", ascending=False).reset_index(drop=True)
+
+
+def timing_observations(timings: pd.DataFrame) -> pd.DataFrame:
+    """Return exactly one independent row per native timing batch.
+
+    Timing CSVs created before native-batch instrumentation duplicated one
+    run-level average over all subjects and cannot support a variance estimate.
+    They are rejected explicitly instead of silently producing a zero-width CI.
+    """
+
+    required = {
+        "timing_observation", "batch_id", "batch_n_subjects",
+        "batch_elapsed_sec", "runtime_sec",
+    }
+    missing = sorted(required - set(timings.columns))
+    if missing:
+        raise RuntimeError(
+            "Cached timings predate native-batch variance tracking "
+            f"(missing {missing}). Re-run the benchmark with overwrite enabled."
+        )
+    marker = timings["timing_observation"]
+    if marker.dtype != bool:
+        marker = marker.astype(str).str.strip().str.lower().isin({"true", "1", "yes"})
+    observations = timings.loc[
+        marker & timings["runtime_sec"].notna() & timings["batch_elapsed_sec"].notna()
+    ].copy()
+    if observations.empty:
+        raise RuntimeError("No independent native-batch timing observations were recorded")
+    if observations["batch_id"].duplicated().any():
+        raise RuntimeError("A native batch is marked as an independent observation more than once")
+    return observations
+
+
+def runtime_statistics(timings: pd.DataFrame) -> pd.DataFrame:
+    """Summarize seconds/image using native batches as independent samples.
+
+    The mean is subject-weighted (total allocated wall time divided by total
+    images). The standard deviation and 95% normal CI describe the distribution
+    of per-image throughput across independent native batches, with the number
+    of batches—not the number of subjects—as the sample size.
+    """
+
+    observations = timing_observations(timings)
+    rows = []
+    for method, frame in observations.groupby("method", sort=False):
+        n_subjects = frame["batch_n_subjects"].astype(float)
+        elapsed = frame["batch_elapsed_sec"].astype(float)
+        rates = frame["runtime_sec"].astype(float)
+        n_batches = len(frame)
+        runtime_mean = elapsed.sum() / n_subjects.sum()
+        runtime_std = rates.std(ddof=1) if n_batches > 1 else np.nan
+        row = {
+            "method": method,
+            "mean": runtime_mean,
+            "std": runtime_std,
+            "count": n_batches,
+            "ci95": 1.96 * runtime_std / np.sqrt(n_batches) if n_batches > 1 else np.nan,
+            "n_subjects": int(n_subjects.sum()),
+        }
+        valid_inference = frame["batch_inference_elapsed_sec"].notna()
+        if valid_inference.any():
+            inference_frame = frame.loc[valid_inference]
+            inference_n = inference_frame["batch_n_subjects"].astype(float)
+            inference_rates = inference_frame["inference_sec"].astype(float)
+            row["inference_mean"] = (
+                inference_frame["batch_inference_elapsed_sec"].astype(float).sum()
+                / inference_n.sum()
+            )
+            row["inference_std"] = (
+                inference_rates.std(ddof=1) if len(inference_frame) > 1 else np.nan
+            )
+        else:
+            row["inference_mean"] = np.nan
+            row["inference_std"] = np.nan
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("method")
 
 
 def screened_methods() -> pd.DataFrame:
@@ -1863,10 +2115,12 @@ __all__ = [
     "method_availability",
     "prediction_path",
     "resolve_benchmark_device",
+    "runtime_statistics",
     "run_benchmark",
     "score_arrays",
     "score_confusion",
     "screened_methods",
     "summarize_benchmark",
+    "timing_observations",
     "write_environment_report",
 ]
