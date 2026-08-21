@@ -233,6 +233,9 @@ def test_scalesurfer_runner_batches_native_tensors_and_writes_final_outputs(
     assert all(row["runtime_sec"] >= row["inference_sec"] >= 0 for row in rows)
     assert {row["prepare_sec"] for row in rows} == {0.0}
     assert {row["batch_dimension"] for row in rows} == {"subjects"}
+    assert sum(row["timing_observation"] for row in rows) == 1
+    assert {row["batch_n_subjects"] for row in rows} == {2}
+    assert sum(row["batch_elapsed_sec"] for row in rows if row["timing_observation"]) > 0
     assert {row["model_version"] for row in rows} == {"macro-epoch-10"}
     assert all(segmentation.prediction_path(case, "scalesurfer", tmp_path).exists() for case in cases)
     assert segmentation._scalesurfer_confusion_cache_path(tmp_path).exists()
@@ -361,7 +364,10 @@ def test_benchmark_dispatches_brainchop_as_one_subject_batch(tmp_path, monkeypat
     def fake_run(cases_arg, output_root, *, device, batch_size):
         observed["case_ids"] = [case.case_id for case in cases_arg]
         observed["batch_size"] = batch_size
-        return 8.0
+        return {
+            "elapsed_sec": 8.0,
+            "batches": [{"case_ids": ["case-0", "case-1"], "elapsed_sec": 6.0}],
+        }
 
     monkeypatch.setattr(segmentation, "_run_brainchop", fake_run)
     monkeypatch.setattr(segmentation, "resolve_benchmark_device", lambda device: "cpu")
@@ -381,3 +387,34 @@ def test_benchmark_dispatches_brainchop_as_one_subject_batch(tmp_path, monkeypat
     assert timing.runtime_sec.tolist() == [4.0, 4.0]
     assert timing.batch_size.tolist() == [2, 2]
     assert timing.batch_dimension.tolist() == ["subjects", "subjects"]
+    assert timing.timing_observation.tolist() == [True, False]
+    assert timing.batch_elapsed_sec.dropna().tolist() == [8.0]
+
+
+def test_runtime_statistics_uses_batches_not_duplicated_subject_rows():
+    timings = pd.DataFrame(
+        [
+            {"method": "model", "case_id": "a", "runtime_sec": 2.0,
+             "inference_sec": 1.5, "batch_id": "b0", "batch_n_subjects": 2,
+             "batch_elapsed_sec": 4.0, "batch_inference_elapsed_sec": 3.0,
+             "timing_observation": True},
+            {"method": "model", "case_id": "b", "runtime_sec": 2.0,
+             "inference_sec": 1.5, "batch_id": "b0", "batch_n_subjects": 2,
+             "batch_elapsed_sec": np.nan, "batch_inference_elapsed_sec": np.nan,
+             "timing_observation": False},
+            {"method": "model", "case_id": "c", "runtime_sec": 4.0,
+             "inference_sec": 3.0, "batch_id": "b1", "batch_n_subjects": 1,
+             "batch_elapsed_sec": 4.0, "batch_inference_elapsed_sec": 3.0,
+             "timing_observation": True},
+        ]
+    )
+
+    observations = segmentation.timing_observations(timings)
+    stats = segmentation.runtime_statistics(timings).loc["model"]
+
+    assert observations.case_id.tolist() == ["a", "c"]
+    assert stats["count"] == 2
+    assert stats["n_subjects"] == 3
+    assert stats["mean"] == 8.0 / 3.0
+    assert stats["std"] == np.sqrt(2.0)
+    assert stats["inference_mean"] == 2.0
