@@ -33,6 +33,8 @@ Or from Python:
     surfer.prepare_images()    # conform to 1 mm 256^3 (mri/orig.mgz)
     surfer.predict_volumes()   # aparc+aseg from the FreeSurfer 8 volume model
     surfer.predict_surfaces()  # white and pial surfaces, thickness, parcellation
+    surfer.plot_surfaces("sub-01")                  # shaded 3-D views, coloured by thickness
+    surfer.plot_surfaces("sub-01", mode="slices")   # T1 slices with white and pial outlines
 
 Outputs (FreeSurfer layout, aligned with ``<subject>/mri/orig.mgz``; they load in Freeview)
 -------------------------------------------------------------------------------------------

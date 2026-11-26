@@ -33,6 +33,8 @@ df_stats = surfer.predict_stats()
 
 # Cortical surfaces (FreeSurfer-format ?h.white / ?h.pial, thickness, aparc.annot)
 surfer.predict_surfaces()
+surfer.plot_surfaces(subjects[0])                  # 3-D views, coloured by thickness
+surfer.plot_surfaces(subjects[0], mode="slices")   # T1 slices with white and pial outlines
 ```
 
 ### Cortical surface reconstruction
@@ -44,7 +46,8 @@ segmentation from the FreeSurfer 8 volume model. It writes FreeSurfer binary
 surfaces (`surf/{lh,rh}.{white,pial}`), vertex-wise `?h.thickness`, `?h.area`
 and `?h.curv`, the Desikan-Killiany `label/?h.aparc.annot`, and
 `label/?h.cortex.label`. Everything is aligned with `mri/orig.mgz`, so it loads
-in Freeview. The model,
+in Freeview. `plot_surfaces()` draws shaded 3-D views (optionally coloured by
+thickness or curvature) or T1 slices with the surface outlines. The model,
 [`rphammonds/scalesurfer-surface`](https://huggingface.co/rphammonds/scalesurfer-surface),
 downloads on first use. For a command-line tool and full usage notes, see
 [`scripts/predict_surfaces.py`](scripts/predict_surfaces.py):

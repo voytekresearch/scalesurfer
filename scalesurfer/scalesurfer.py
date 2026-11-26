@@ -260,8 +260,9 @@ class ScaleSurfer(ScaleSurferRuntime):
         (one extra volume-model pass per subject). Writes FreeSurfer
         binary surfaces ``surf/{lh,rh}.{white,pial}`` in the conformed
         ``orig.mgz`` frame, plus ``?h.thickness``, ``?h.area``, ``?h.curv``,
-        ``label/?h.aparc.annot`` (Desikan-Killiany via fsaverage correspondence)
-        and ``label/?h.cortex.label`` when ``write_measures`` is True.
+        ``label/?h.aparc.annot`` (Desikan-Killiany, sampled from the segmentation)
+        and ``label/?h.cortex.label`` when ``write_measures`` is True. View them with
+        :meth:`plot_surfaces`.
 
         Returns a dict ``{subject: {"timings": ..., "outputs": ...}}``.
         """
@@ -872,6 +873,48 @@ class ScaleSurfer(ScaleSurferRuntime):
             display_mode=display_mode,
             **plot_kwargs,
         )
+
+    def plot_surfaces(
+        self,
+        subject_id: str,
+        *,
+        mode: str = "3d",
+        surface: str = "pial",
+        overlay: str | dict | None = "auto",
+        hemis: tuple[str, ...] = ("lh", "rh"),
+        views: tuple[str, ...] = ("lateral", "medial"),
+        planes: tuple[str, ...] = ("coronal", "axial", "sagittal"),
+        **plot_kwargs,
+    ):
+        """Plot a subject's reconstructed surfaces (from :meth:`predict_surfaces`); returns a matplotlib figure.
+
+        ``mode="3d"``: shaded views of ``surface`` (``"pial"`` or ``"white"``), one row per hemisphere and
+        one column per view (``lateral``, ``medial``, ``dorsal``, ``ventral``, ``anterior``, ``posterior``).
+        ``overlay`` colours the surface: ``"thickness"``, ``"curv"``, ``"area"``, per-hemisphere arrays
+        ``{"lh": ..., "rh": ...}``, or None; ``"auto"`` uses thickness when it was written.
+        ``mode="slices"``: slices of ``mri/orig.mgz`` (``planes``) with the white (yellow) and pial (red)
+        outlines. Extra keyword arguments go to :func:`scalesurfer.surface.plotting.plot_surfaces_3d`
+        (``cmap``, ``vmin``, ``vmax``, ``width``) or :func:`~scalesurfer.surface.plotting.plot_surfaces_slices`
+        (``positions``, ``resolution``).
+        """
+        from .surface.plotting import plot_surfaces_3d, plot_surfaces_slices
+
+        subject_id = str(subject_id)
+        subject_path = self.subject_dir / subject_id
+        missing = [f"surf/{h}.{k}" for h in hemis for k in ("white", "pial") if not (subject_path / "surf" / f"{h}.{k}").exists()]
+        if missing:
+            raise FileNotFoundError(f"{subject_id}: missing {', '.join(missing)}; run predict_surfaces() first")
+        title = plot_kwargs.pop("title", subject_id)
+        if mode == "3d":
+            if overlay == "auto":
+                overlay = "thickness" if all((subject_path / "surf" / f"{h}.thickness").exists() for h in hemis) else None
+            return plot_surfaces_3d(subject_path, surface=surface, overlay=overlay, hemis=hemis, views=views, device=self.device,
+                                    title=title, **plot_kwargs)
+        if mode == "slices":
+            if not (subject_path / "mri" / "orig.mgz").exists():
+                raise FileNotFoundError(f"{subject_path / 'mri' / 'orig.mgz'} not found; run prepare_images() first")
+            return plot_surfaces_slices(subject_path, planes=planes, hemis=hemis, title=title, **plot_kwargs)
+        raise ValueError("mode must be '3d' or 'slices'")
 
     def export_volumes(
         self,
