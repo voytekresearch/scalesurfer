@@ -19,6 +19,7 @@ _MODEL_REPOS = {
     "stats-v6": ("scalesurfer-stats-v6", "stats_model.safetensors"),
     "stats-v7": ("scalesurfer-stats-v7", "stats_model.safetensors"),
     "stats-v8": ("scalesurfer-stats-v8", "stats_model.safetensors"),
+    "surface": ("scalesurfer-surface", "meshnet.safetensors"),
 }
 
 
@@ -34,6 +35,9 @@ def _selected_models(fs_versions: int | str | Iterable[int | str] | None) -> dic
             continue
         if version in {"base", "all", "base_all", "stats_base_all"}:
             selected["stats-base"] = _MODEL_REPOS["stats-base"]
+            continue
+        if version in {"surface", "surfaces", "csr"}:
+            selected["surface"] = _MODEL_REPOS["surface"]
             continue
         for prefix in ("fsv", "fs", "v"):
             if version.startswith(prefix):
@@ -66,7 +70,8 @@ def fetch_all_models(
     ``scalesurfer-stats`` defaults are fetched. Pass one or more explicit
     ``fs_versions`` to fetch legacy versioned models, for example
     ``fs_versions=7`` or ``fs_versions=(6, 7)``. ``"base"`` selects the
-    legacy version-independent stats model.
+    legacy version-independent stats model and ``"surface"`` the cortical
+    surface reconstruction model.
     """
     try:
         from huggingface_hub import hf_hub_download

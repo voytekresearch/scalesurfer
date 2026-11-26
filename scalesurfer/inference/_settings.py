@@ -38,4 +38,10 @@ VOLUME_MODEL_SPECS = {
     8: {"repo_name": "scalesurfer-v8"},
 }
 VOLUME_PROVENANCE_FILENAME = "scalesurfer_aparc_aseg.json"
+# Surface models are trained on segmentations from the FS8 volume model (scalesurfer-v8), so the surface stage
+# always reads that model's segmentation, whatever ``fs_version`` the volume outputs use: on validation subjects,
+# segmentations from the other volume models raise surface error by 0.02-0.09 mm ASSD for models that take the
+# segmentation as input (scripts/seg_version_surface_test.py).
+SURFACE_SEGMENTATION_FS_VERSION = 8
+SURFACE_SEGMENTATION_FILENAME = "aparc+aseg.fs8.pt"
 VOLUME_LOG_FILENAME = "scalesurfer_aparc_aseg.log"
