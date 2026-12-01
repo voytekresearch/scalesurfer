@@ -12,7 +12,7 @@ from tqdm.auto import tqdm
 
 from scalesurfer.convert import export_subject_volume
 from scalesurfer.inference._datasets import StatsTensorDataset, VolumeOrigDataset
-from scalesurfer.inference._io import write_stats_prediction_job, write_volume_prediction_job
+from scalesurfer.inference._io import save_torch_zip_deflated, torch_load_weights, write_stats_prediction_job, write_volume_prediction_job
 from scalesurfer.inference._models import (
     dense_label_save_dtype,
     load_volume_model_config,
@@ -26,8 +26,15 @@ from scalesurfer.inference._runtime import (
     default_inference_num_workers,
     normalize_writer_backend,
 )
-from scalesurfer.inference._settings import DEFAULT_OUTPUT_FS_VERSION, VOLUME_PROVENANCE_FILENAME
+from scalesurfer.inference._settings import (
+    DEFAULT_OUTPUT_FS_VERSION,
+    SURFACE_SEGMENTATION_FILENAME,
+    SURFACE_SEGMENTATION_FS_VERSION,
+    VOLUME_PROVENANCE_FILENAME,
+)
 from scalesurfer.models.volume import TransUNet3D
+from scalesurfer.surface.inference import SURFACE_PROVENANCE_FILENAME, SurfacePredictor
+from scalesurfer.surface.mesh_inference import load_surface_predictor
 from scalesurfer.stats import (
     PREDICTED_STATS_LONG_FILENAME,
     PREDICTED_STATS_PROVENANCE_FILENAME,
@@ -52,6 +59,7 @@ class ScaleSurfer(ScaleSurferRuntime):
         n_jobs_cpu=1,
         fs_version=None,
         volume_checkpoint_path: str | Path | None = None,
+        surface_checkpoint_path: str | Path | None = None,
         device=None,
         volume_dtype="float32",
         progress=True,
@@ -80,6 +88,11 @@ class ScaleSurfer(ScaleSurferRuntime):
             versioned repository.
         volume_dtype : str or torch.dtype, default="float32"
             Floating dtype for volume inference weights and input batches.
+        surface_checkpoint_path : str or pathlib.Path, optional
+            Explicit local surface-model checkpoint (``.pt`` or ``.safetensors``)
+            used by :meth:`predict_surfaces`. When omitted, the released
+            ``scalesurfer-surface`` model is resolved from the local model
+            directory or Hugging Face.
         volume_checkpoint_path : str or pathlib.Path, optional
             Explicit local volume-model checkpoint. When omitted, the checkpoint
             registered for ``fs_version`` is resolved from the normal cache/Hugging
@@ -142,6 +155,11 @@ class ScaleSurfer(ScaleSurferRuntime):
         self.volume_dtype = normalize_volume_dtype(volume_dtype)
 
         self._model_volume = None
+        self._surface_predictor = None
+        self._surface_seg_model = None
+        self.surface_checkpoint_path = (
+            None if surface_checkpoint_path is None else Path(surface_checkpoint_path).expanduser().resolve()
+        )
         self._stats_predictors = {}
         self.predicted_volumes = None
         self.df_stats = None
@@ -169,6 +187,8 @@ class ScaleSurfer(ScaleSurferRuntime):
         """Free memory."""
         self._empty_cache()
         self._model_volume = None
+        self._surface_predictor = None
+        self._surface_seg_model = None
         self._stats_predictors = {}
         self.df_stats = None
         self.df_stats_long = None
@@ -183,6 +203,119 @@ class ScaleSurfer(ScaleSurferRuntime):
             self._model_volume.eval()
         return self._model_volume
 
+
+    @property
+    def surface_predictor(self) -> SurfacePredictor:
+        """Lazy load the cortical surface model (SurfaceNet or MeshNet, chosen from the checkpoint)."""
+        if self._surface_predictor is None:
+            self._surface_predictor = load_surface_predictor(self.surface_checkpoint_path, device=self.device)
+        return self._surface_predictor
+
+    def _surface_segmentation_filename(self) -> str:
+        """Segmentation file the surface model reads.
+
+        Surface models are trained on segmentations from the FS8 volume model, so ``mri/aparc+aseg.pt`` is
+        reused only when it came from that model; otherwise an FS8 segmentation is written next to it.
+        """
+        fs8 = SURFACE_SEGMENTATION_FS_VERSION
+        if self.fs_version == fs8 and Path(self.chkpt_path_volume).resolve() == Path(resolve_volume_checkpoint_path(fs8)).resolve():
+            return "aparc+aseg.pt"
+        return SURFACE_SEGMENTATION_FILENAME
+
+    @property
+    def surface_segmentation_model(self) -> TransUNet3D:
+        """Lazy load the FS8 volume model whose segmentations the surface models are trained on."""
+        if self._surface_seg_model is None:
+            path = resolve_volume_checkpoint_path(SURFACE_SEGMENTATION_FS_VERSION)
+            model = TransUNet3D(**load_volume_model_config(path))
+            model.load_state_dict(load_volume_state_dict(path))
+            self._surface_seg_model = model.to(device=self.device, dtype=self.volume_dtype).eval()
+        return self._surface_seg_model
+
+    def _predict_surface_segmentation(self, subject: str) -> Path:
+        """Write ``mri/aparc+aseg.fs8.pt`` (dense labels from the FS8 volume model) for the surface stage."""
+        mri_dir = self.subject_dir / subject / "mri"
+        model = self.surface_segmentation_model
+        orig = torch.as_tensor(torch_load_weights(mri_dir / "orig.pt")).squeeze()  # z-scored by prepare_images
+        x = orig[None, None].to(device=self.device, dtype=self.volume_dtype)
+        with torch.inference_mode():
+            dense = model.predict_volume_fast(x, patch_chunk_size=64)[0]
+        out = mri_dir / SURFACE_SEGMENTATION_FILENAME
+        save_torch_zip_deflated(dense.to(device="cpu", dtype=dense_label_save_dtype(model.n_classes)).contiguous(), out)
+        return out
+
+    def predict_surfaces(
+        self,
+        subjects: list[str] | None = None,
+        *,
+        overwrite: bool | None = None,
+        write_measures: bool = True,
+    ) -> dict[str, dict]:
+        """Reconstruct white and pial surfaces for each subject.
+
+        Requires ``mri/orig.pt`` (from :meth:`prepare_images`). The surface model
+        reads a segmentation from the FS8 volume model, the one it was trained
+        with: ``mri/aparc+aseg.pt`` when :meth:`predict_volumes` ran with
+        ``fs_version=8``, otherwise ``mri/aparc+aseg.fs8.pt``, written here
+        (one extra volume-model pass per subject). Writes FreeSurfer
+        binary surfaces ``surf/{lh,rh}.{white,pial}`` in the conformed
+        ``orig.mgz`` frame, plus ``?h.thickness``, ``?h.area``, ``?h.curv``,
+        ``label/?h.aparc.annot`` (Desikan-Killiany, sampled from the segmentation)
+        and ``label/?h.cortex.label`` when ``write_measures`` is True. View them with
+        :meth:`plot_surfaces`.
+
+        Returns a dict ``{subject: {"timings": ..., "outputs": ...}}``.
+        """
+        overwrite = self.overwrite if overwrite is None else bool(overwrite)
+        selected = [str(s) for s in (self.subjects if subjects is None else subjects)]
+        unknown = sorted(set(selected) - {str(s) for s in self.subjects})
+        if unknown:
+            raise ValueError(f"Unknown subject(s): {unknown[:5]}")
+        todo = []
+        for subject in selected:
+            done = all((self.subject_dir / subject / "surf" / name).exists() for name in ("lh.white", "lh.pial", "rh.white", "rh.pial"))
+            if done and not overwrite and self._check_existing_output_version(
+                subject,
+                output_path=self.subject_dir / subject / "surf" / "lh.white",
+                provenance_filename=SURFACE_PROVENANCE_FILENAME,
+                requested_fs_version=self.fs_version,
+                requested_checkpoint_path=None,
+                output_label="surfaces",
+            ):
+                continue
+            todo.append(subject)
+        if self.verbose and len(todo) < len(selected):
+            print(f"[scalesurfer] reusing existing surfaces for {len(selected) - len(todo):,} subject(s)")
+        results: dict[str, dict] = {}
+        if not todo:
+            return results
+        predictor = self.surface_predictor
+        seg_name = self._surface_segmentation_filename()
+        seg_checkpoint = self.chkpt_path_volume if seg_name == "aparc+aseg.pt" else resolve_volume_checkpoint_path(SURFACE_SEGMENTATION_FS_VERSION)
+        t0 = time()
+        for subject in self._tqdm(todo, total=len(todo), desc="Predicting surfaces"):
+            mri_dir = self.subject_dir / subject / "mri"
+            needed = [mri_dir / "orig.pt"] + ([mri_dir / "aparc+aseg.pt"] if seg_name == "aparc+aseg.pt" else [])
+            missing = [str(p) for p in needed if not p.exists()]
+            if missing:
+                raise FileNotFoundError(
+                    "predict_surfaces needs prepared inputs and a predicted segmentation; missing: " + ", ".join(missing)
+                )
+            seg_s = 0.0
+            if seg_name != "aparc+aseg.pt" and (overwrite or not (mri_dir / seg_name).exists()):
+                ts = time()
+                self._predict_surface_segmentation(subject)
+                self._sync_device()
+                seg_s = time() - ts
+            prediction = predictor.predict_subject(self.subject_dir, subject, write=False, seg_filename=seg_name)
+            prediction.timings["fs8_segmentation_s"] = seg_s
+            provenance = {"generator": f"scalesurfer.surface.{type(predictor).__name__}", "segmentation": {"file": f"mri/{seg_name}", "fs_version": SURFACE_SEGMENTATION_FS_VERSION, "volume_checkpoint_path": str(seg_checkpoint)}}
+            written = predictor.write_subject_outputs(prediction, self.subject_dir / subject, write_measures=write_measures, provenance=provenance)
+            results[subject] = {"timings": prediction.timings, "outputs": {k: str(v) for k, v in written.items()}}
+        self._sync_device()
+        if self.verbose:
+            self._log_timing("predict_surfaces", time() - t0, n=len(todo))
+        return results
 
     def stats_predictor(
         self,
@@ -740,6 +873,48 @@ class ScaleSurfer(ScaleSurferRuntime):
             display_mode=display_mode,
             **plot_kwargs,
         )
+
+    def plot_surfaces(
+        self,
+        subject_id: str,
+        *,
+        mode: str = "3d",
+        surface: str = "pial",
+        overlay: str | dict | None = "auto",
+        hemis: tuple[str, ...] = ("lh", "rh"),
+        views: tuple[str, ...] = ("lateral", "medial"),
+        planes: tuple[str, ...] = ("coronal", "axial", "sagittal"),
+        **plot_kwargs,
+    ):
+        """Plot a subject's reconstructed surfaces (from :meth:`predict_surfaces`); returns a matplotlib figure.
+
+        ``mode="3d"``: shaded views of ``surface`` (``"pial"`` or ``"white"``), one row per hemisphere and
+        one column per view (``lateral``, ``medial``, ``dorsal``, ``ventral``, ``anterior``, ``posterior``).
+        ``overlay`` colours the surface: ``"thickness"``, ``"curv"``, ``"area"``, per-hemisphere arrays
+        ``{"lh": ..., "rh": ...}``, or None; ``"auto"`` uses thickness when it was written.
+        ``mode="slices"``: slices of ``mri/orig.mgz`` (``planes``) with the white (yellow) and pial (red)
+        outlines. Extra keyword arguments go to :func:`scalesurfer.surface.plotting.plot_surfaces_3d`
+        (``cmap``, ``vmin``, ``vmax``, ``width``) or :func:`~scalesurfer.surface.plotting.plot_surfaces_slices`
+        (``positions``, ``resolution``).
+        """
+        from .surface.plotting import plot_surfaces_3d, plot_surfaces_slices
+
+        subject_id = str(subject_id)
+        subject_path = self.subject_dir / subject_id
+        missing = [f"surf/{h}.{k}" for h in hemis for k in ("white", "pial") if not (subject_path / "surf" / f"{h}.{k}").exists()]
+        if missing:
+            raise FileNotFoundError(f"{subject_id}: missing {', '.join(missing)}; run predict_surfaces() first")
+        title = plot_kwargs.pop("title", subject_id)
+        if mode == "3d":
+            if overlay == "auto":
+                overlay = "thickness" if all((subject_path / "surf" / f"{h}.thickness").exists() for h in hemis) else None
+            return plot_surfaces_3d(subject_path, surface=surface, overlay=overlay, hemis=hemis, views=views, device=self.device,
+                                    title=title, **plot_kwargs)
+        if mode == "slices":
+            if not (subject_path / "mri" / "orig.mgz").exists():
+                raise FileNotFoundError(f"{subject_path / 'mri' / 'orig.mgz'} not found; run prepare_images() first")
+            return plot_surfaces_slices(subject_path, planes=planes, hemis=hemis, title=title, **plot_kwargs)
+        raise ValueError("mode must be '3d' or 'slices'")
 
     def export_volumes(
         self,
