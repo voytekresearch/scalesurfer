@@ -48,8 +48,8 @@ and `?h.curv`, the Desikan-Killiany `label/?h.aparc.annot`, and
 `label/?h.cortex.label`. Everything is aligned with `mri/orig.mgz`, so it loads
 in Freeview. `plot_surfaces()` draws shaded 3-D views (optionally coloured by
 thickness or curvature) or T1 slices with the surface outlines. The model,
-[`rphammonds/scalesurfer-surface`](https://huggingface.co/rphammonds/scalesurfer-surface),
-downloads on first use. For a command-line tool and full usage notes, see
+[`rphammonds/scalesurfer-surface`](https://huggingface.co/rphammonds/scalesurfer-surface)
+(release 1.1; release 1.0 is its tag `v1.0`), downloads on first use. For a command-line tool and full usage notes, see
 [`scripts/predict_surfaces.py`](scripts/predict_surfaces.py):
 
 ```bash
@@ -60,11 +60,11 @@ python scripts/predict_surfaces.py sub-01_T1w.nii.gz --out results/
 On a held-out test set of 804 scans from 67 institutions, scored against each
 scan's own FreeSurfer surfaces:
 
-* **Accuracy:** median average symmetric surface distance is 0.154 mm, against
+* **Accuracy:** median average symmetric surface distance is 0.153 mm, against
   0.179 mm for DeepSurfer and 0.259 mm for BrainNet. It is lower than both in
   every FreeSurfer version (5, 6, 7, 8).
-* **Self-intersections:** 0.001 % of faces.
-* **Speed:** about 2.5 s per scan end to end on an RTX 5090.
+* **Self-intersections:** 0.002 % of faces.
+* **Speed:** about 2.6 s per scan end to end on an RTX 5090.
 * **Thickness:** error is level with DeepSurfer overall but higher on
   FreeSurfer 8 and per region. Check thickness-based results against FreeSurfer.
 

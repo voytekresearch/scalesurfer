@@ -66,6 +66,9 @@ class MeshNetConfig:
     sigma: str = "normal"                # "none" | "normal" (1 log-sigma per vertex) | "axis" (3, BrainNet)
     feature_align: bool = True           # False reproduces BrainNet's misaligned coarse-map sampling
     gradient_checkpointing: bool = True
+    ckpt_min_order: int = 0              # white steps at ico orders below this are not checkpointed (memory is small there)
+    ckpt_pial: bool = True               # checkpoint the pial steps
+    ckpt_refine: bool = True             # checkpoint the column refiners
     placement: str = "extent"            # template affine: "extent" (bounding box, no rotation) | "centroids" (label-centroid affine, placement.py)
     # column refinement (ColumnRefiner): after white and pial, every vertex may move only along its own normal; the
     # offset is a soft-argmax over `refine_bins` candidate positions in [-refine_range, +refine_range] mm, scored from
@@ -499,8 +502,8 @@ class MeshNet(nn.Module):
     def _pial_ckpt(self, p, *maps, extra):
         return self._pial_step(list(maps), p, extra)
 
-    def _maybe_ckpt(self, fn, *args):
-        if self.cfg.gradient_checkpointing and self.training and torch.is_grad_enabled():
+    def _maybe_ckpt(self, fn, *args, use: bool = True):
+        if use and self.cfg.gradient_checkpointing and self.training and torch.is_grad_enabled():
             return checkpoint(fn, *args, use_reentrant=False)
         return fn(*args)
 
@@ -544,7 +547,7 @@ class MeshNet(nn.Module):
                     else:
                         gaps = self._remaining_gaps(gaps0, dirs0, w - result["white_base"], p - result["pial_base"])
                 w_in, p_in = w, p
-                w, p, s, lw, lp, nw, np_ = self._maybe_ckpt(partial(self._refine_ckpt, ico=ico, order=out_order, k=k, gaps=gaps, coll=coll, free=free), w, p, *maps32, vol)
+                w, p, s, lw, lp, nw, np_ = self._maybe_ckpt(partial(self._refine_ckpt, ico=ico, order=out_order, k=k, gaps=gaps, coll=coll, free=free), w, p, *maps32, vol, use=self.cfg.ckpt_refine)
                 if self.collect_columns:  # per-pass column distributions for direct supervision (trainer: w_col_ce)
                     result.setdefault("columns", []).append(dict(white=w_in.detach(), pial=p_in.detach(), n_white=nw.detach(), n_pial=np_.detach(),
                                                                  logp_white=lw, logp_pial=lp, offsets=self.refiners[k].offsets))
@@ -586,7 +589,7 @@ class MeshNet(nn.Module):
         for order in range(c.start_order, out_order + 1):
             steps = c.steps_at(order)
             for _ in range(steps):
-                out = self._maybe_ckpt(partial(self._white_ckpt, ico=ico, order=order), x, *maps32)
+                out = self._maybe_ckpt(partial(self._white_ckpt, ico=ico, order=order), x, *maps32, use=order >= self.cfg.ckpt_min_order)
                 x = x + out[..., :3] / steps
                 if c.sigma_channels:
                     s = s + out[..., 3:] / steps
@@ -609,7 +612,7 @@ class MeshNet(nn.Module):
                 extra = (n, white, prof)
         p, ps = white, white_s
         for _ in range(c.pial_steps):
-            out = self._maybe_ckpt(partial(self._pial_ckpt, extra=extra), p, *maps32)
+            out = self._maybe_ckpt(partial(self._pial_ckpt, extra=extra), p, *maps32, use=self.cfg.ckpt_pial)
             p = p + out[..., :3] / c.pial_steps
             if c.sigma_channels:
                 ps = ps + out[..., 3:] / c.pial_steps

@@ -12,6 +12,7 @@ SurfaceNet (``data.py``); only the template is the fsaverage icosphere (``icosph
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -126,6 +127,7 @@ class MeshTrainConfig:
     # each FreeSurfer major version (reference meta.json; none = 8). Sites come from site_map (CSV sid,site), else the
     # sid prefix before "__" (the OpenNeuro dataset).
     site_cap: int = 0
+    site_power: float = -1.0  # >= 0: a site's draw mass is n_site ** site_power (0.5 = square root; 1 = no cap), replacing site_cap
     version_shares: str = ""
     site_map: str | None = None
     # site_cycle: same per-subject probabilities as the balanced weights, but a site hands out its subjects in a shuffled
@@ -171,15 +173,17 @@ def subject_major(cache_root, sid: str) -> str:
     return v[:1] if v[:1] in "5678" and v[:1] else "?"
 
 
-def balanced_weights(train_ids: list[str], majors: list[str], sites: list[str], site_cap: int, shares: dict[str, float]) -> np.ndarray:
-    """Per-subject sampling weights: within a version, each site gets mass min(n_site, site_cap) (n_site if no cap) split
-    equally over its subjects; versions get the given shares (all versions present, by mass, when shares is empty)."""
+def balanced_weights(train_ids: list[str], majors: list[str], sites: list[str], site_cap: int, shares: dict[str, float],
+                     site_power: float = -1.0) -> np.ndarray:
+    """Per-subject sampling weights: within a version, each site gets mass min(n_site, site_cap) (n_site if no cap), or
+    n_site ** site_power when site_power >= 0, split equally over its subjects; versions get the given shares (all
+    versions present, by mass, when shares is empty)."""
     n = len(train_ids)
     w = np.zeros(n)
     count: dict[tuple[str, str], int] = {}
     for m, s in zip(majors, sites):
         count[(m, s)] = count.get((m, s), 0) + 1
-    mass = {k: (min(c, site_cap) if site_cap else c) for k, c in count.items()}
+    mass = {k: (float(c) ** site_power if site_power >= 0 else (min(c, site_cap) if site_cap else c)) for k, c in count.items()}
     vmass: dict[str, float] = {}
     for (m, _), x in mass.items():
         vmass[m] = vmass.get(m, 0.0) + x
@@ -272,7 +276,7 @@ def _placement_noise(rng: np.random.Generator, centre: np.ndarray) -> np.ndarray
 
 class MeshTrainer:
     def __init__(self, model_cfg: MeshNetConfig, cfg: MeshTrainConfig, device: str = "cuda"):
-        self.cfg, self.device = cfg, device
+        self.cfg, self.device = cfg, torch.device(device)
         torch.manual_seed(cfg.seed)
         np.random.seed(cfg.seed)
         self.out_dir = Path(cfg.output_dir)
@@ -432,7 +436,7 @@ class MeshTrainer:
             majors = [subject_major(cfg.cache_root, s) for s in train_ids]
             sites = [smap.get(s, s.split("__")[0]) for s in train_ids]
             shares = {k: float(v) for k, v in (x.split(":") for x in cfg.version_shares.split(",") if x)} if cfg.version_shares else {}
-            w = balanced_weights(train_ids, majors, sites, cfg.site_cap, shares)
+            w = balanced_weights(train_ids, majors, sites, cfg.site_cap, shares, cfg.site_power)
             left = sorted({m for m, x in zip(majors, w) if x == 0})
             if left:
                 print(f"[mesh-train] versions without a share are not sampled: {left}", flush=True)
@@ -450,7 +454,7 @@ class MeshTrainer:
                 e[1].add(s)
                 e[2] += x
             tot = sum(e[2] for e in summ.values()) or 1.0
-            print("[mesh-train] balanced sampling (site cap %d): " % cfg.site_cap
+            print(("[mesh-train] balanced sampling (site mass n^%g): " % cfg.site_power if cfg.site_power >= 0 else "[mesh-train] balanced sampling (site cap %d): " % cfg.site_cap)
                   + ", ".join(f"FS{m} {e[0]} subjects / {len(e[1])} sites -> {100 * e[2] / tot:.1f} %" for m, e in sorted(summ.items())), flush=True)
             (self.out_dir / "sampling_weights.json").write_text(json.dumps(dict(zip(train_ids, [float(x) for x in w]))))
         elif cfg.fs8_share > 0:
@@ -471,8 +475,11 @@ class MeshTrainer:
                                tissue_norm=mc.in_channels > N_INPUT_CHANNELS)
         aug = prep.affine.numpy().astype(np.float64)
         base = prep.init_affines
-        if mc.placement == "centroids":
-            A0 = centroid_affine(segmentation_to_fs_labels(sample.seg).to(self.device))
+        if mc.placement == "centroids":  # depends only on the subject's segmentation: computed once per subject (exact)
+            cache = self.__dict__.setdefault("_centroid_cache", {})
+            A0 = cache.get(sample.subject)
+            if A0 is None:
+                A0 = cache[sample.subject] = centroid_affine(segmentation_to_fs_labels(sample.seg).to(self.device))
             base = {h: A0 for h in HEMIS}
         affines = {}
         for h in HEMIS:
@@ -585,8 +592,11 @@ class MeshTrainer:
             # with zero weight, training thickness is only logged: compute it on logging steps only (~10% of a step)
             want_thick = cfg.thickness_weight or not self.model.training or (self.step + 1) % cfg.log_every == 0
             if "thickness" in gtw and want_thick:
-                th, err = thickness_loss(surf["white"], surf["pial"], topo, gtw["vertices"], gtw["thickness"], mask=cortex,
-                                         n_samples=None if full_thickness else int(cfg.thickness_samples))
+                # log-only thickness must not consume the training random stream (else the run depends on --log-every)
+                with (torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else [])
+                      if not cfg.thickness_weight else contextlib.nullcontext()):
+                    th, err = thickness_loss(surf["white"], surf["pial"], topo, gtw["vertices"], gtw["thickness"], mask=cortex,
+                                             n_samples=None if full_thickness else int(cfg.thickness_samples))
                 if cfg.thickness_weight:
                     total = total + cfg.thickness_weight * th
                 logs[f"thick_err/{hemi}"] = float(err)
@@ -629,6 +639,12 @@ class MeshTrainer:
     # ------------------------------------------------------------------ eval
     @torch.no_grad()
     def evaluate(self, order: int, phase: int) -> dict[str, float]:
+        # validation draws its own random numbers (point samples): run it on a forked state so the training stream,
+        # and therefore the trained model, does not depend on --val-every or the validation list
+        with torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else []):
+            return self._evaluate(order, phase)
+
+    def _evaluate(self, order: int, phase: int) -> dict[str, float]:
         self.model.eval()
         sums, n, sif, per_subject, sif_kind, thick_extra = {}, 0, [], {}, {}, {}
         for samples in self.val_loader:

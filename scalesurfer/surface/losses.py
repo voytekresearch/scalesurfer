@@ -151,6 +151,63 @@ def nearest_neighbor(
     return dist, idx
 
 
+@torch.no_grad()
+def nearest_neighbors_k(query: torch.Tensor, reference: torch.Tensor, k: int, cell: float = 2.0, levels: int = 4,
+                        chunk: int = 16_384) -> torch.Tensor:
+    """Indices (N, k) of the ``k`` nearest ``reference`` points of every query point, exact.
+
+    Grid hashing as in :func:`nearest_neighbor`: a query whose k-th match lies closer than the cell size has its
+    true k nearest points inside its 27 neighbouring cells; the others are re-run with the cell doubled, then by
+    brute force. ``k == 1`` returns the same indices as :func:`nearest_neighbor`.
+    """
+    q, r = query.detach(), reference.detach()
+    nq, k = q.shape[0], int(min(k, reference.shape[0]))
+    out = torch.zeros((nq, k), dtype=torch.long, device=q.device)
+    pending = torch.arange(nq, device=q.device)
+    size = float(cell)
+    for _ in range(int(levels)):
+        if pending.numel() == 0:
+            return out
+        qp = q[pending]
+        lo = torch.minimum(qp.min(0).values, r.min(0).values) - size
+        hi = torch.maximum(qp.max(0).values, r.max(0).values) + size
+        dims = ((hi - lo) / size).floor().long() + 3
+        strides = torch.tensor([int(dims[1] * dims[2]), int(dims[2]), 1], device=q.device)
+        n_cells = int(dims.prod())
+        r_id = (((r - lo) / size).floor().long() * strides).sum(1)
+        order = torch.argsort(r_id)
+        r_sorted = r[order]
+        counts = torch.bincount(r_id, minlength=n_cells)
+        k_eff = max(16, int(counts.max()))
+        if k_eff > 512:
+            break
+        starts = torch.cumsum(counts, 0) - counts
+        offs = torch.stack(torch.meshgrid(*(torch.arange(-1, 2, device=q.device),) * 3, indexing="ij"), -1).reshape(-1, 3)
+        neigh = (offs * strides).sum(1)
+        ar = torch.arange(k_eff, device=q.device)
+        ch = max(1024, min(int(chunk), (128 * 1024 * 1024) // (27 * k_eff * 3)))
+        done_all = torch.zeros(pending.numel(), dtype=torch.bool, device=q.device)
+        for s0 in range(0, pending.numel(), ch):
+            qs = qp[s0 : s0 + ch]
+            q_id = (((qs - lo) / size).floor().long() * strides).sum(1)
+            cells = (q_id[:, None] + neigh[None, :]).clamp(0, n_cells - 1)
+            cand = (starts[cells][:, :, None] + ar[None, None, :]).clamp(max=r.shape[0] - 1).reshape(qs.shape[0], -1)
+            valid = (ar[None, None, :] < counts[cells][:, :, None]).reshape(qs.shape[0], -1)
+            d2 = ((r_sorted[cand] - qs[:, None, :]) ** 2).sum(-1)
+            d2 = torch.where(valid, d2, torch.full_like(d2, float("inf")))
+            dk, j = d2.topk(k, dim=1, largest=False)
+            out[pending[s0 : s0 + ch]] = order[cand.gather(1, j)]
+            done_all[s0 : s0 + ch] = dk[:, -1] < size * size
+        pending = pending[~done_all]
+        size *= 2.0
+    for s0 in range(0, pending.numel(), 2048):  # brute force for what is left
+        idx = pending[s0 : s0 + 2048]
+        with _ExactMatmul():
+            d = torch.cdist(q[idx], r)
+        out[idx] = d.topk(k, dim=1, largest=False).indices
+    return out
+
+
 def chamfer_normal_loss(
     pred_points: torch.Tensor,
     pred_normals: torch.Tensor,
@@ -231,11 +288,14 @@ def point_to_mesh_distance(
     mesh_vertices: torch.Tensor,
     mesh_faces: torch.Tensor,
     vertex_faces: torch.Tensor,
+    k_vertices: int = 8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Distance from each point to the mesh surface around the nearest mesh vertex.
+    """Distance from each point to the mesh surface around its ``k_vertices`` nearest mesh vertices.
 
-    The candidate triangles are the faces incident to the nearest vertex
-    (``vertex_faces``, (V, K)). The closest candidate and the barycentric
+    The candidate triangles are the faces incident to those vertices (``vertex_faces``, (V, K)). With
+    ``k_vertices=1`` (the code before 2026-11-26) the closest face is missed where it is not incident to the single
+    nearest vertex: on pial meshes ~13 % of points, +0.016 mm on average (audit 2026-11-26); 4 vertices bring this
+    to ~0.002 mm. The closest candidate and the barycentric
     weights of its closest point are found without autograd; the distance is
     then recomputed from those (fixed) weights, which gives the exact
     gradient with respect to both ``points`` and ``mesh_vertices`` (envelope
@@ -243,8 +303,12 @@ def point_to_mesh_distance(
     Returns (distance, face index).
     """
     with torch.no_grad():
-        _, idx = nearest_neighbor(points, mesh_vertices)
-        cand = vertex_faces[idx]  # (N, K)
+        if k_vertices <= 1:
+            _, idx = nearest_neighbor(points, mesh_vertices)
+            cand = vertex_faces[idx]  # (N, K)
+        else:
+            idx = nearest_neighbors_k(points, mesh_vertices, k_vertices)  # (N, k)
+            cand = vertex_faces[idx].reshape(idx.shape[0], -1)  # (N, k*K); duplicates are harmless for the argmin
         n, k = cand.shape
         tri = mesh_faces[cand.reshape(-1)]
         mv = mesh_vertices.detach()

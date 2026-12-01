@@ -3,7 +3,7 @@
 
 From a T1 scan, ScaleSurfer writes each hemisphere's white and pial surfaces in FreeSurfer format,
 plus vertex-wise thickness and the Desikan-Killiany parcellation. On an RTX 5090 it takes about
-2.5 s per scan end to end: conforming 0.6 s, segmentation 0.5 s, surfaces 1.4 s (medians over 48
+2.6 s per scan end to end: conforming 0.6 s, segmentation 0.5 s, surfaces 1.5 s (medians over 48
 test scans).
 
 Install
