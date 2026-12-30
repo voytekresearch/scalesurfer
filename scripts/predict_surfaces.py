@@ -13,15 +13,22 @@ Install
 The models are downloaded from Hugging Face on first use and cached:
 
 * rphammonds/scalesurfer-v8       volume model (FreeSurfer 8 aparc+aseg); its segmentation is the surface model's input
-* rphammonds/scalesurfer-surface  surface model (MeshNet, run "F"): meshnet.safetensors + config.json
+* rphammonds/scalesurfer-surface  surface model (release 1.1): meshnet.safetensors + config.json
+
+For compute nodes without internet, fetch both once on a node that has it:
+
+    python -c "from scalesurfer.models.hub import fetch_all_models; fetch_all_models(fs_versions='surface')"
 
 Usage
 -----
     # one or more scans (NIfTI or MGZ); subject names are taken from the file names
     python scripts/predict_surfaces.py sub-01_T1w.nii.gz sub-02_T1w.nii.gz --out results/
 
-    # every T1 in a folder, explicit names, on the CPU (slow: minutes per scan)
-    python scripts/predict_surfaces.py scans/ --out results/ --device cpu
+    # explicit subject names, one per input file, on the CPU (slow: minutes per scan)
+    python scripts/predict_surfaces.py a.nii.gz b.nii.gz --subjects sub-01 sub-02 --out results/ --device cpu
+
+    # every T1 in a folder (names from the file names)
+    python scripts/predict_surfaces.py scans/ --out results/
 
     # a local checkpoint (.safetensors next to its config.json, or a training .pt)
     python scripts/predict_surfaces.py sub-01_T1w.nii.gz --out results/ --checkpoint path/to/meshnet.safetensors
@@ -36,29 +43,34 @@ Or from Python:
     surfer.plot_surfaces("sub-01")                  # shaded 3-D views, coloured by thickness
     surfer.plot_surfaces("sub-01", mode="slices")   # T1 slices with white and pial outlines
 
+Existing outputs are reused; pass --overwrite (or overwrite=True) to recompute. Outputs older than
+mri/orig.pt or the segmentation are recomputed automatically.
+
 Outputs (FreeSurfer layout, aligned with ``<subject>/mri/orig.mgz``; they load in Freeview)
 -------------------------------------------------------------------------------------------
-    <out>/<subject>/mri/orig.mgz                    conformed T1
-    <out>/<subject>/mri/aparc+aseg.*                volume segmentation
-    <out>/<subject>/surf/{lh,rh}.{white,pial}       surfaces, 163,842 vertices each (fsaverage7 / ico-7 topology)
-    <out>/<subject>/surf/{lh,rh}.{thickness,area,curv}
-    <out>/<subject>/label/{lh,rh}.aparc.annot       Desikan-Killiany, sampled from the segmentation
+    <out>/<subject>/mri/orig.mgz                       conformed T1
+    <out>/<subject>/mri/aparc+aseg.*                   volume segmentation
+    <out>/<subject>/surf/{lh,rh}.{white,pial}          surfaces, 163,842 vertices each (fsaverage7 / ico-7 topology)
+    <out>/<subject>/surf/{lh,rh}.thickness             cortical thickness (0 outside cortex)
+    <out>/<subject>/surf/{lh,rh}.{area,area.pial}      vertex area of the white and pial surfaces
+    <out>/<subject>/surf/{lh,rh}.curv                  mean curvature of the white surface
+    <out>/<subject>/label/{lh,rh}.aparc.annot          Desikan-Killiany, sampled from the segmentation
     <out>/<subject>/label/{lh,rh}.cortex.label
-    <out>/<subject>/scalesurfer_surfaces.json       provenance: models, segmentation used, timings
+    <out>/<subject>/scripts/scalesurfer_surfaces.json  provenance: models, segmentation used, timings
 
-    freeview -v results/sub-01/mri/orig.mgz -f results/sub-01/surf/lh.white:edgecolor=blue results/sub-01/surf/lh.pial:edgecolor=red
+    freeview -v results/sub-01/mri/orig.mgz -f results/sub-01/surf/lh.white:edgecolor=yellow results/sub-01/surf/lh.pial:edgecolor=red
 
 The model
 ---------
 MeshNet deforms a smoothed fsaverage template, placed from the segmentation's label centroids,
 coarse to fine (ico-1 to ico-7) with a 3-D CNN encoder and a graph network on the mesh. Two
 column refiners then search along each vertex normal for the white and pial boundaries.
-4.59 M parameters. One pre-registered training run on 9,139 scans with FreeSurfer 5.x, 6, 7.x
-and 8.2 references, from OpenNeuro, ABIDE I/II, HCP, CoRR, ADHD-200 and HBN.
+4.59 M parameters. One pre-registered training run on 17,269 scans from 580 source datasets
+with FreeSurfer 5.x, 6, 7.x and 8.2 references.
 
 Held-out test set, 804 scans from 67 institutions, scored against each scan's own FreeSurfer
-surfaces: median ASSD 0.154 mm (DeepSurfer 0.179, BrainNet 0.259) and 0.001 % self-intersecting
-faces. F has lower ASSD than DeepSurfer and BrainNet in every FreeSurfer version and pooled.
+surfaces: median ASSD 0.153 mm (DeepSurfer 0.179, BrainNet 0.259) and 0.002 % self-intersecting
+faces. Its ASSD is lower than DeepSurfer's and BrainNet's in every FreeSurfer version and pooled.
 
 Limits
 ------
@@ -66,7 +78,7 @@ Limits
   scans, other contrasts, lesions, or infants.
 * Thickness error is level with DeepSurfer pooled but higher on FreeSurfer 8 and per region.
   Check thickness-based results against FreeSurfer before relying on them.
-* For non-commercial academic research. Some of the training datasets restrict commercial use.
+* For non-commercial academic research only: several training datasets restrict commercial use.
 """
 
 from __future__ import annotations

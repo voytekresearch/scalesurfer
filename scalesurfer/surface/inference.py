@@ -117,7 +117,12 @@ def inference_sample(t1: torch.Tensor, seg: torch.Tensor, subject: str, device, 
 
 
 def resolve_surface_checkpoint_path(checkpoint_path: str | Path | None = None, *, local_files_only: bool = False) -> Path:
-    """Explicit path, ``SCALESURFER_SURFACE_MODEL_DIR``, or the Hugging Face release."""
+    """Local path of a legacy SurfaceNet checkpoint: an explicit path or ``SCALESURFER_SURFACE_MODEL_DIR``.
+
+    SurfaceNet has no released weights. The released surface model is MeshNet: load it with
+    :func:`scalesurfer.surface.load_surface_predictor` (or ``ScaleSurfer.predict_surfaces``).
+    ``local_files_only`` is accepted for backward compatibility; nothing is downloaded.
+    """
     if checkpoint_path is not None:
         path = Path(checkpoint_path).expanduser().resolve()
         if not path.is_file():
@@ -129,14 +134,10 @@ def resolve_surface_checkpoint_path(checkpoint_path: str | Path | None = None, *
             candidate = Path(model_root).expanduser() / name
             if candidate.exists():
                 return candidate
-    try:
-        from huggingface_hub import hf_hub_download
-    except ImportError as exc:  # pragma: no cover
-        raise ImportError("Install huggingface-hub or set SCALESURFER_SURFACE_MODEL_DIR") from exc
-    namespace = os.environ.get("SCALESURFER_HF_NAMESPACE", "rphammonds").strip().strip("/")
-    repo_id = f"{namespace}/{DEFAULT_SURFACE_HF_REPO}" if namespace else DEFAULT_SURFACE_HF_REPO
-    hf_hub_download(repo_id=repo_id, filename="config.json", repo_type="model", local_files_only=local_files_only)
-    return Path(hf_hub_download(repo_id=repo_id, filename=SURFACE_MODEL_FILENAME, repo_type="model", local_files_only=local_files_only))
+    raise FileNotFoundError(
+        "SurfacePredictor (legacy SurfaceNet) needs a local checkpoint. For the released surface model use "
+        "scalesurfer.surface.load_surface_predictor() or ScaleSurfer.predict_surfaces()."
+    )
 
 
 def load_surface_checkpoint(path: str | Path) -> tuple[dict, SurfaceNetConfig, dict]:
@@ -228,7 +229,11 @@ def mean_curvature_proxy(vertices: torch.Tensor, faces: torch.Tensor, topo) -> t
 
 
 class SurfacePredictor:
-    """Predict FreeSurfer-style white/pial surfaces from prepared ScaleSurfer tensors."""
+    """Legacy SurfaceNet predictor, and the base class of :class:`~scalesurfer.surface.mesh_inference.MeshPredictor`.
+
+    It holds the shared output code (``derived_measures``, ``write_subject_outputs``, ``predict_subject``).
+    SurfaceNet itself has no released weights; use :func:`scalesurfer.surface.load_surface_predictor`.
+    """
 
     # Where the cortex mask (thickness set to 0 outside it, ?h.cortex.label) comes from:
     # "parcellation": vertices whose label sampled from the segmentation is a cortical region (the medial wall stays 0);
@@ -315,7 +320,6 @@ class SurfacePredictor:
                 thickness = torch.where(cortex, thickness, torch.zeros_like(thickness))
                 out[hemi] = {
                     "thickness": thickness.cpu().numpy(),
-                    "thickness_corresponding": torch.where(cortex, (pial - white).norm(dim=-1), torch.zeros_like(thickness)).cpu().numpy(),
                     "area": vertex_areas(white, topo.faces).cpu().numpy(),
                     "area_pial": vertex_areas(pial, topo.faces).cpu().numpy(),
                     "curv": mean_curvature_proxy(white, topo.faces, topo).cpu().numpy(),
@@ -351,16 +355,14 @@ class SurfacePredictor:
                 for key, fname in (("thickness", "thickness"), ("area", "area"), ("area_pial", "area.pial"), ("curv", "curv")):
                     written[f"{hemi}.{fname}"] = write_fs_overlay(subject_dir / "surf" / f"{hemi}.{fname}", measures[hemi][key], n_faces)
                 H = self.template[hemi]
-                # Default parcellation: sampled from ScaleSurfer's aparc+aseg along the white normals
-                # (FreeSurfer's mris_sample_parc convention); the fsaverage-transferred labels are kept too.
+                # Parcellation sampled from ScaleSurfer's aparc+aseg along the white normals (FreeSurfer's
+                # mris_sample_parc convention). fsaverage's labels by vertex index are not written: MeshNet keeps
+                # little vertex correspondence, so they reach Dice 0.52 against 0.87 for the sampled labels.
                 labels = prediction.parcellation.get(hemi)
                 if labels is None:
                     labels = H.aparc.cpu().numpy()
                 written[f"{hemi}.aparc.annot"] = write_fs_annot(
                     subject_dir / "label" / f"{hemi}.aparc.annot", labels, self.template.aparc_ctab, self.template.aparc_names
-                )
-                written[f"{hemi}.aparc.template.annot"] = write_fs_annot(
-                    subject_dir / "label" / f"{hemi}.aparc.template.annot", H.aparc.cpu().numpy(), self.template.aparc_ctab, self.template.aparc_names
                 )
                 cortex_ids = np.nonzero(self.cortex_mask(prediction, hemi).cpu().numpy())[0]
                 written[f"{hemi}.cortex.label"] = write_fs_label_fast(
@@ -370,7 +372,7 @@ class SurfacePredictor:
         scripts_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "kind": "surfaces",
-            "generator": "scalesurfer.surface.SurfacePredictor",
+            "generator": f"scalesurfer.surface.{type(self).__name__}",
             "created_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             "subject": prediction.subject,
             "checkpoint_path": str(self.checkpoint_path),

@@ -16,6 +16,8 @@ from typing import Sequence
 import numpy as np
 import torch
 
+from .geometry import vox2tkr_affine
+
 HEMI_NAMES = {"lh": "left", "rh": "right"}
 WHITE_COLOR, PIAL_COLOR = "#ffd23f", "#ff4d4d"  # Freeview's convention: yellow white surface, red pial
 _BASE = np.array([0.80, 0.78, 0.74])
@@ -283,7 +285,7 @@ def plot_surfaces_slices(
     subject_path = Path(subject_path)
     t1 = nib.load(str(subject_path / "mri" / "orig.mgz"))
     data = np.asarray(t1.dataobj, np.float32)
-    to_vox = np.linalg.inv(t1.header.get_vox2ras_tkr())
+    to_vox = np.linalg.inv(vox2tkr_affine(t1))  # not header.get_vox2ras_tkr(): that assumes an LIA orig.mgz
     meshes = {(h, k): _read_surface(subject_path / "surf", h, k) for h in hemis for k in surfaces}
     pial = np.concatenate([meshes[(h, "pial" if "pial" in surfaces else surfaces[-1])][0] for h in hemis])
     lo, hi = pial.min(0) - 6, pial.max(0) + 6

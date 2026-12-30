@@ -4,7 +4,7 @@ The surface network reads the segmentation as ``N_SEG_CHANNELS`` channels (``dat
 label group, "other non-zero", hemisphere sign). From argmax labels they are a boundary quantised to voxel faces; from
 the softmax (each group's channel = the summed probability of its classes, hemisphere = P(left) - P(right)) they keep
 the volume model's sub-voxel boundary and its uncertainty. The same function and quantisation serve the training cache
-(scripts/build_soft_seg_cache.py) and inference, so a model sees the same input in both.
+(scripts/training/build_soft_seg_cache.py) and inference, so a model sees the same input in both.
 
 Payload (``data.soft_seg_volume`` reads it): ``{"origin": (3,) int64, "probs": (6, d, h, w) uint8 (probability x 255),
 "hemi": (d, h, w) int8 ((P_left - P_right) x 127)}`` over the bounding box of non-background probability.

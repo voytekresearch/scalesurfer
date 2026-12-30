@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .geometry import HEMIS, MeshTopology, laplacian_smooth_numpy
+from .geometry import HEMIS, MeshTopology, apply_affine, laplacian_smooth_numpy
 
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 ICO_TEMPLATE_PATH = TEMPLATE_DIR / "fsaverage_ico.npz"
@@ -185,4 +185,21 @@ class IcoHierarchy:
         return kept.scatter_reduce(0, idx, x[self.pool_src[order]], reduce="amax", include_self=True)
 
 
-__all__ = ["ICO_TEMPLATE_PATH", "IcoHierarchy", "MAX_ICO", "build_fsaverage_ico_template", "build_ico_faces", "n_vertices"]
+class IcoTemplate:
+    """fsaverage icosphere template: smoothed white per hemisphere (tkr mm), DK labels, cortex mask."""
+
+    def __init__(self, path=ICO_TEMPLATE_PATH, device="cpu"):
+        d = np.load(path)
+        self.white = {h: torch.as_tensor(d[f"{h}_white_smooth"], dtype=torch.float32) for h in HEMIS}
+        self.cortex = {h: torch.as_tensor(d[f"{h}_cortex"]).to(device) for h in HEMIS}
+        self.aparc = {h: torch.as_tensor(d[f"{h}_aparc"]).long().to(device) for h in HEMIS}
+        self.aparc_names = [str(n) for n in d["aparc_names"]]
+        self.aparc_ctab = d["aparc_ctab"]
+
+    def start_vertices(self, order: int, affines: dict[str, np.ndarray]) -> torch.Tensor:
+        """(2, V_order, 3) template vertices mapped by per-hemisphere tkr -> frame affines."""
+        return torch.stack([apply_affine(affines[h], self.white[h][: n_vertices(order)]) for h in HEMIS])
+
+
+
+__all__ = ["ICO_TEMPLATE_PATH", "IcoHierarchy", "IcoTemplate", "MAX_ICO", "build_fsaverage_ico_template", "build_ico_faces", "n_vertices"]

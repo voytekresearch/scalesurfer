@@ -1,10 +1,9 @@
 """Datasets, input-channel construction, cropping and augmentation for surface training.
 
-Training samples come from ``data/tensors_gcloud`` (conformed ``orig.pt``) and
-``data/surface_cache`` (predicted ``aparc+aseg_pred.pt`` and ground-truth
-``surfaces.pt`` written by ``scripts/build_surface_cache.py``). The split is
-the FreeSurfer-8 split used by the volume model (``build_v8_split_from_root``),
-so the 48 test subjects were never seen by either network.
+Training samples come from a tensor root (``<root>/<subject>/mri/orig.pt``, conformed T1) and a
+surface cache (``<cache>/<subject>/``: the FS8 volume model's ``aparc+aseg_pred.pt`` and the
+ground-truth ``surfaces.pt``, written by ``scripts/training/build_surface_cache.py``). Defaults are
+under ``data/`` (see ``DATA_ROOT``); the layout is described in ``docs/training.md``.
 """
 
 from __future__ import annotations
@@ -25,9 +24,12 @@ from .template import HEMIS, LEFT_HEMI_LABELS, RIGHT_HEMI_LABELS, SurfaceTemplat
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_TENSORS_ROOT = REPO_ROOT / "data" / "tensors_gcloud"
-DEFAULT_CACHE_ROOT = REPO_ROOT / "data" / "surface_cache"
-DEFAULT_FS_ROOT = REPO_ROOT / "data" / "fs8_freesurfer_stats_cache"
+# Training-data folder: the clone's ``data/`` unless SCALESURFER_DATA_DIR is set (needed when the package is
+# installed from a wheel, where REPO_ROOT is site-packages). Inference never reads these defaults.
+DATA_ROOT = Path(os.environ.get("SCALESURFER_DATA_DIR", REPO_ROOT / "data")).expanduser()
+DEFAULT_TENSORS_ROOT = DATA_ROOT / "tensors_gcloud"
+DEFAULT_CACHE_ROOT = DATA_ROOT / "surface_cache"
+DEFAULT_FS_ROOT = DATA_ROOT / "fs8_freesurfer_stats_cache"
 
 # Label groups turned into soft input channels (order matters: see N_SEG_CHANNELS).
 WHITE_MATTER_LABELS = (2, 41, 251, 252, 253, 254, 255, 77)
@@ -64,7 +66,7 @@ def segmentation_channels(seg: torch.Tensor) -> torch.Tensor:
 
 def soft_seg_volume(soft: dict, shape, device=None, dtype=torch.float16) -> torch.Tensor:
     """(N_SEG_CHANNELS, *shape) soft segmentation channels from a ``soft_seg.pt`` payload
-    (scripts/build_soft_seg_cache.py): the label-group probabilities and "other non-zero" (uint8, x255) and the
+    (scripts/training/build_soft_seg_cache.py): the label-group probabilities and "other non-zero" (uint8, x255) and the
     hemisphere sign P(left) - P(right) (int8, x127), in ``segmentation_channels`` order, stored over a bounding box at
     ``origin``; 0 outside it (background), as the one-hot channels are."""
     out = torch.zeros((N_SEG_CHANNELS, *[int(v) for v in shape]), dtype=dtype, device=device)

@@ -3,6 +3,7 @@ name = "scalesurfer"
 version = "0.1.3"
 description = "Fast 3D brain segmentation and FreeSurfer-like statistics inference."
 readme = "README.md"
+license = {file = "LICENSE"}  # code; the released model weights are for non-commercial academic research only
 requires-python = ">=3.11"
 authors = [
     {name = "Ryan Hammonds"},

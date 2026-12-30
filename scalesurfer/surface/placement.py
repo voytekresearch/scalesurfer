@@ -17,6 +17,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .geometry import vox2tkr_affine
+
 CENTROIDS_PATH = Path(__file__).resolve().parent / "templates" / "fsaverage_label_centroids.npz"
 _CACHE: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
@@ -29,7 +31,7 @@ def build_fsaverage_centroids(freesurfer_home: str | Path, out: Path = CENTROIDS
     lab = torch.as_tensor(np.asarray(img.dataobj).astype(np.int64))
     labels, xyz, counts = label_centroids(lab)
     keep = (labels > 0) & (counts >= min_voxels)
-    tkr = img.header.get_vox2ras_tkr()
+    tkr = vox2tkr_affine(img)
     xyz_tkr = xyz[keep] @ tkr[:3, :3].T + tkr[:3, 3]
     np.savez(out, labels=labels[keep], xyz=xyz_tkr.astype(np.float64), counts=counts[keep])
     return out

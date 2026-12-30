@@ -6,8 +6,8 @@ evaluation script, the timing script and ``ScaleSurfer.predict_surfaces`` can us
 Placement is the same as in training: the segmentation-extent affine of the SurfaceNet template places the
 smoothed fsaverage ico template; the network then deforms it to ico-``out_order`` (163,842 vertices at 7).
 The default parcellation and the cortex mask (thickness, ``?h.cortex.label``) are sampled from the
-segmentation like SurfaceNet's; fsaverage's labels by vertex index are kept only as ``?h.aparc.template.annot``
-(MeshNet keeps little fsaverage vertex correspondence).
+segmentation like SurfaceNet's; fsaverage's labels by vertex index are not used (MeshNet keeps little
+fsaverage vertex correspondence).
 """
 
 from __future__ import annotations
@@ -24,13 +24,12 @@ import torch
 
 from .data import N_INPUT_CHANNELS, prepare_subject
 from .geometry import HEMIS
-from .icosphere import IcoHierarchy, n_vertices
+from .icosphere import IcoHierarchy, IcoTemplate, n_vertices
 from .inference import SurfacePrediction, SurfacePredictor, inference_sample
 from .meshnet import MeshNet, MeshNetConfig
 from .parcellation import sample_parcellation
 from .placement import centroid_affine
 from .template import DEFAULT_TEMPLATE_PATH, load_template
-from .train_mesh import IcoTemplate
 
 
 MESHNET_MODEL_FILENAME = "meshnet.safetensors"
@@ -197,6 +196,8 @@ def load_surface_predictor(checkpoint_path: str | Path | None, *, device=None, *
 
     With no checkpoint the released model is used: MeshNet ``meshnet.safetensors`` from the
     ``scalesurfer-surface`` Hugging Face repo (or ``SCALESURFER_SURFACE_MODEL_DIR``).
+    The released weights are for non-commercial academic research only (several training datasets
+    restrict commercial use); the code is Apache-2.0.
     """
     if checkpoint_path is None:
         checkpoint_path = resolve_meshnet_checkpoint_path()

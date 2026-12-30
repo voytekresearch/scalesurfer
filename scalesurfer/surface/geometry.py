@@ -41,29 +41,37 @@ def conformed_tkr_from_ras_voxel() -> np.ndarray:
     return affine
 
 
+def vox2tkr_affine(image: nib.spatialimages.SpatialImage | str | Path) -> np.ndarray:
+    """Native voxel -> tkr ("surface RAS") mm affine of ``image``, as FreeSurfer computes it.
+
+    FreeSurfer's tkr matrix keeps the volume's direction cosines and voxel sizes and moves the
+    volume centre (voxel ``shape / 2``) to the origin. nibabel's ``MGHHeader.get_vox2ras_tkr()``
+    instead always returns the matrix of an LIA-stored volume, which is wrong for any other storage
+    order, for example the RAS ``orig.mgz`` that ``prepare_images()`` writes without FreeSurfer.
+    For LIA volumes the two agree exactly.
+    """
+    if isinstance(image, (str, Path)):
+        image = nib.load(str(image))
+    affine = np.asarray(image.affine, dtype=np.float64)
+    shape = np.asarray(image.shape[:3], dtype=np.float64)
+    vox2tkr = affine.copy()
+    vox2tkr[:3, 3] = -affine[:3, :3] @ (shape / 2.0)
+    return vox2tkr
+
+
 def tkr_from_ras_voxel_affine(image: nib.spatialimages.SpatialImage | str | Path | None) -> np.ndarray:
     """Return the 4x4 affine mapping canonical-RAS voxel indices to tkr mm.
 
     ``image`` is the native (not reoriented) FreeSurfer volume whose header
-    defines the surface frame, typically ``mri/orig.mgz``. ``None`` falls
-    back to the conformed-volume constant.
+    defines the surface frame, typically ``mri/orig.mgz``, stored in any
+    orientation. ``None`` falls back to the conformed LIA-volume constant.
     """
     if image is None:
         return conformed_tkr_from_ras_voxel()
     if isinstance(image, (str, Path)):
         image = nib.load(str(image))
-    header = image.header
-    if hasattr(header, "get_vox2ras_tkr"):
-        vox2tkr = np.asarray(header.get_vox2ras_tkr(), dtype=np.float64)
-    else:
-        # Generic fallback: tkr space is centred on the volume with the
-        # scanner direction cosines, which is exactly what FreeSurfer does.
-        affine = np.asarray(image.affine, dtype=np.float64)
-        shape = np.asarray(image.shape[:3], dtype=np.float64)
-        vox2tkr = affine.copy()
-        vox2tkr[:3, 3] = -affine[:3, :3] @ (shape / 2.0)
     native_from_ras_voxel = inv_ornt_aff(io_orientation(image.affine), image.shape[:3])
-    return vox2tkr @ native_from_ras_voxel
+    return vox2tkr_affine(image) @ native_from_ras_voxel
 
 
 def apply_affine(affine: np.ndarray | torch.Tensor, points):
@@ -414,6 +422,7 @@ __all__ = [
     "taubin_smooth_numpy",
     "tkr_from_ras_voxel_affine",
     "tkr_to_ras_voxel",
+    "vox2tkr_affine",
     "unique_edges",
     "vertex_adjacency_lists",
     "vertex_normals",

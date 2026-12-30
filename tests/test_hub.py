@@ -43,3 +43,18 @@ def test_fetch_all_models_uses_released_hugging_face_paths(tmp_path, monkeypatch
         ("rphammonds/scalesurfer-stats-v7", "stats_model.safetensors"),
         ("rphammonds/scalesurfer-stats-v7", "config.json"),
     }
+
+
+def test_fetch_all_models_surface_includes_its_segmentation_model(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", _fake_downloader(tmp_path, calls))
+
+    paths = fetch_all_models(fs_versions="surface", cache_dir=tmp_path)
+
+    assert set(paths) == {"surface", "volume-v8"}
+    assert {(call["repo_id"], call["filename"]) for call in calls} == {
+        ("rphammonds/scalesurfer-surface", "meshnet.safetensors"),
+        ("rphammonds/scalesurfer-surface", "config.json"),
+        ("rphammonds/scalesurfer-v8", "transunet3d.safetensors"),
+        ("rphammonds/scalesurfer-v8", "config.json"),
+    }

@@ -26,7 +26,7 @@ from torch.utils.data import DataLoader, WeightedRandomSampler
 from .collisions import penetration_loss, ray_gaps, self_intersecting_mask
 from .data import DEFAULT_CACHE_ROOT, DEFAULT_TENSORS_ROOT, N_INPUT_CHANNELS, SurfaceSubjectDataset, collate_list, prepare_subject, surface_split
 from .geometry import HEMIS, apply_affine, sample_points_on_mesh
-from .icosphere import ICO_TEMPLATE_PATH, IcoHierarchy, n_vertices
+from .icosphere import IcoHierarchy, IcoTemplate, n_vertices
 from .losses import nearest_neighbor, thickness_loss
 from .inference import segmentation_to_fs_labels
 from .mesh_losses import coarse_boost, distance_terms, edge_cv_loss, label_anchor_distance, normal_angle_loss, tangential_only, taubin_loss, triangle_quality_loss
@@ -94,8 +94,8 @@ class MeshTrainConfig:
     thickness_weight: float = 0.0
     thickness_samples: int = 32768
     # vertex-correspondence warm-up (A12): per-phase weight of the squared distance between template vertex i and
-    # its sphere.reg-resampled FreeSurfer target (``<cache>/<sid>/corr.pt``, scripts/build_correspondence.py);
-    # subjects without corr.pt use the distance terms only. "0" = off.
+    # its sphere.reg-resampled FreeSurfer target (``<cache>/<sid>/corr.pt``; its builder is not part of this repository);
+    # subjects without corr.pt use the distance terms only. "0" = off (release 1.1).
     corr_weight: str = "0"
     select_thickness_weight: float = 1.0
     augment: bool = True
@@ -242,22 +242,6 @@ class SiteCycleSampler(torch.utils.data.Sampler):
 def _per_phase(spec: str, phase: int) -> float:
     vals = [float(v) for v in str(spec).split(",")]
     return vals[min(phase, len(vals) - 1)]
-
-
-class IcoTemplate:
-    """fsaverage icosphere template: smoothed white per hemisphere (tkr mm), DK labels, cortex mask."""
-
-    def __init__(self, path=ICO_TEMPLATE_PATH, device="cpu"):
-        d = np.load(path)
-        self.white = {h: torch.as_tensor(d[f"{h}_white_smooth"], dtype=torch.float32) for h in HEMIS}
-        self.cortex = {h: torch.as_tensor(d[f"{h}_cortex"]).to(device) for h in HEMIS}
-        self.aparc = {h: torch.as_tensor(d[f"{h}_aparc"]).long().to(device) for h in HEMIS}
-        self.aparc_names = [str(n) for n in d["aparc_names"]]
-        self.aparc_ctab = d["aparc_ctab"]
-
-    def start_vertices(self, order: int, affines: dict[str, np.ndarray]) -> torch.Tensor:
-        """(2, V_order, 3) template vertices mapped by per-hemisphere tkr -> frame affines."""
-        return torch.stack([apply_affine(affines[h], self.white[h][: n_vertices(order)]) for h in HEMIS])
 
 
 def _placement_noise(rng: np.random.Generator, centre: np.ndarray) -> np.ndarray:
@@ -794,4 +778,4 @@ class MeshTrainer:
         return self.out_dir / "meshnet_best.pt"
 
 
-__all__ = ["IcoTemplate", "MeshTrainConfig", "MeshTrainer"]
+__all__ = ["MeshTrainConfig", "MeshTrainer"]

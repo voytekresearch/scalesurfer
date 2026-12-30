@@ -43,10 +43,11 @@ surfer.plot_surfaces(subjects[0], mode="slices")   # T1 slices with white and pi
 with MeshNet. It deforms a smoothed fsaverage template, coarse to fine, into
 163,842 vertices per surface (fsaverage7 topology). Its input is the T1 plus the
 segmentation from the FreeSurfer 8 volume model. It writes FreeSurfer binary
-surfaces (`surf/{lh,rh}.{white,pial}`), vertex-wise `?h.thickness`, `?h.area`
-and `?h.curv`, the Desikan-Killiany `label/?h.aparc.annot`, and
-`label/?h.cortex.label`. Everything is aligned with `mri/orig.mgz`, so it loads
-in Freeview. `plot_surfaces()` draws shaded 3-D views (optionally coloured by
+surfaces (`surf/{lh,rh}.{white,pial}`), vertex-wise `?h.thickness`, `?h.area`,
+`?h.area.pial` and `?h.curv`, the Desikan-Killiany `label/?h.aparc.annot`,
+`label/?h.cortex.label`, and a provenance file
+`scripts/scalesurfer_surfaces.json`. Everything is aligned with `mri/orig.mgz`,
+so it loads in Freeview. `plot_surfaces()` draws shaded 3-D views (optionally coloured by
 thickness or curvature) or T1 slices with the surface outlines. The model,
 [`rphammonds/scalesurfer-surface`](https://huggingface.co/rphammonds/scalesurfer-surface)
 (release 1.1; release 1.0 is its tag `v1.0`), downloads on first use. For a command-line tool and full usage notes, see
@@ -70,6 +71,21 @@ scan's own FreeSurfer surfaces:
 
 The model card has the full results and limits. The model is for
 non-commercial academic research.
+
+Notes:
+
+* **Two volume models in GPU memory.** Unless `predict_volumes()` ran with
+  `fs_version=8`, `predict_surfaces()` also loads the FreeSurfer 8 volume model,
+  whose segmentation is the surface model's input. That model stays in GPU memory
+  only while `predict_surfaces()` runs. On small GPUs, use `fs_version=8` or lower
+  `predict_surfaces(patch_chunk_size=...)`.
+* **Reused outputs.** Existing surfaces are reused. They are recomputed when they are
+  older than `mri/orig.pt` or the segmentation, and refused when they came from a
+  different model. Pass `overwrite=True` to recompute.
+* **No internet on compute nodes.** Prefetch the surface model and the FreeSurfer 8
+  volume model with `fetch_all_models(fs_versions="surface")`. Add `"default"` to
+  the tuple for the default volume and stats models.
+* **Retraining.** See [`docs/training.md`](docs/training.md).
 
 ## GPU
 

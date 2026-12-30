@@ -81,7 +81,7 @@ class MeshNetConfig:
     refine_depth: int = 4
     refine_extra_channels: int = 0       # >0: a second, wider graph U-Net per refiner whose logits are added (zero-initialised head:
                                          # a checkpoint without it loads unchanged; capacity added where fine placement is decided)
-    soft_seg: bool = False               # read the volume model's grouped probabilities (soft_seg.pt, scripts/build_soft_seg_cache.py) as
+    soft_seg: bool = False               # read the volume model's grouped probabilities (soft_seg.pt, scripts/training/build_soft_seg_cache.py) as
                                          # the segmentation channels instead of one-hot argmax labels: they keep its sub-voxel boundary
                                          # (0.5 crossing 0.159 mm from FreeSurfer 8's white surface vs 0.197 for the argmax) and its
                                          # uncertainty. Same channel count, so a one-hot model loads unchanged
