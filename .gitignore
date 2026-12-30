@@ -15,3 +15,6 @@ wheels/
 * copy*
 /scalesurfer/experiments/.segmentation_tools/
 /data/method_comparison/
+
+# training scripts whose names match the patterns above
+!scripts/training/*.py
